@@ -43,7 +43,7 @@ class _FakeDoc:
 
 
 def test_rag_stream_emits_disclaimer_as_tokens(monkeypatch):
-    monkeypatch.setattr(llm_provider, "get_llm", lambda: _FakeLLM())
+    monkeypatch.setattr(llm_provider, "build_llm", lambda _m: _FakeLLM())
 
     async def collect():
         tokens, done = "", None
@@ -67,7 +67,7 @@ def test_sse_persists_emergency_answer(monkeypatch):
     monkeypatch.setattr(server, "append",
                         lambda sid, role, content: persisted.append((sid, role, content)))
 
-    async def fake_stream(_q, _h):
+    async def fake_stream(_q, _h, **_kwargs):
         yield {"type": "emergency", "content": "请立即拨打 120", "keyword": "胸痛"}
         yield {"type": "done", "answer": "请立即拨打 120", "sources": [],
                "path": "guardrail", "mode": "guardrail"}
@@ -88,7 +88,7 @@ def test_sse_persists_streamed_answer_with_disclaimer(monkeypatch):
     monkeypatch.setattr(server, "append",
                         lambda sid, role, content: persisted.append((sid, role, content)))
 
-    async def fake_stream(_q, _h):
+    async def fake_stream(_q, _h, **_kwargs):
         yield {"type": "token", "content": "回答正文"}
         yield {"type": "token", "content": DISCLAIMER}
         yield {"type": "done", "answer": "回答正文" + DISCLAIMER, "sources": [],
@@ -109,7 +109,7 @@ def test_sse_does_not_persist_without_sid(monkeypatch):
     monkeypatch.setattr(server, "append",
                         lambda sid, role, content: persisted.append((sid, role, content)))
 
-    async def fake_stream(_q, _h):
+    async def fake_stream(_q, _h, **_kwargs):
         yield {"type": "token", "content": "游客回答"}
         yield {"type": "done", "answer": "游客回答", "sources": []}
 
@@ -129,11 +129,11 @@ def test_emergency_question_not_sent_to_llm(question, monkeypatch):
     from app.core.service import answer_stream
     calls = []
 
-    def boom():
+    def boom(_model):
         calls.append(1)
         raise AssertionError("急症问题不得调用大模型")
 
-    monkeypatch.setattr(llm_provider, "get_llm", boom)
+    monkeypatch.setattr(llm_provider, "build_llm", boom)
 
     async def collect():
         return [ev async for ev in answer_stream(question)]

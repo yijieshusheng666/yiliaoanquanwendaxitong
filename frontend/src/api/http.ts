@@ -1,4 +1,6 @@
 // 统一 HTTP 封装：自动附带 Bearer token，统一错误处理。
+// 游客匿名身份由服务端通过 HttpOnly Cookie（anonymous_session）维护，
+// 前端不再把匿名标识存 localStorage / 手动放在请求头里。
 
 const TOKEN_KEY = 'medsafe_token'
 const USER_KEY = 'medsafe_user'
@@ -41,7 +43,7 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
 
-  const resp = await fetch(url, { ...init, headers })
+  const resp = await fetch(url, { credentials: 'same-origin', ...init, headers })
   if (!resp.ok) {
     let detail = `请求失败 (${resp.status})`
     try {
@@ -56,8 +58,19 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
-  get: <T>(url: string) => request<T>(url),
-  post: <T>(url: string, body?: unknown) =>
-    request<T>(url, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
-  del: <T>(url: string) => request<T>(url, { method: 'DELETE' }),
+  get: <T>(url: string, init?: RequestInit) => request<T>(url, init),
+  post: <T>(url: string, body?: unknown, init?: RequestInit) =>
+    request<T>(url, {
+      ...init,
+      method: 'POST',
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }),
+  put: <T>(url: string, body?: unknown, init?: RequestInit) =>
+    request<T>(url, {
+      ...init,
+      method: 'PUT',
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }),
+  del: <T>(url: string, init?: RequestInit) =>
+    request<T>(url, { ...init, method: 'DELETE' }),
 }

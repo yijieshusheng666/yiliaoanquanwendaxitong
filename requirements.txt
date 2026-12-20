@@ -12,7 +12,13 @@ rank-bm25==0.2.2
 sentence-transformers==3.4.1
 # torch 建议安装 CPU 版以减小体积：
 #   pip install torch --index-url https://download.pytorch.org/whl/cpu
+# ★ 但国内三个常见源都装不到 CPU 版（详见 deploy/README.md「torch 源的选择」）★
 torch>=2.2.0
+# ★ 必须钉住 numpy<2 ★
+# torch 2.2.x 是用 NumPy 1.x ABI 编译的，与 NumPy 2.x 不兼容，
+# 导入时静默报「Failed to initialize NumPy: _ARRAY_API not found」，
+# 表现为 UserWarning 容易被忽略，但向量↔numpy 互操作会失败。
+numpy<2
 
 # ===== PDF 生成（说明书语料，数据初始化用）=====
 reportlab==4.2.5
@@ -22,6 +28,13 @@ fastapi==0.115.12
 uvicorn[standard]==0.34.2
 python-dotenv==1.0.1
 pydantic==2.11.4
+
+# ===== 聊天附件解析（仅当前对话临时上下文，不入知识库）=====
+python-multipart>=0.0.20
+pypdf>=5.0.0
+python-docx>=1.1.2
+Pillow>=11.0.0
+pytesseract>=0.3.13
 
 # ===== 工具 =====
 httpx==0.28.1

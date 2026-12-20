@@ -21,6 +21,12 @@ data/MANIFEST.json
 # WorkBuddy 本地工作数据
 .workbuddy/
 
+# 本地调试产物与部署包（不入库）
+.dumate/
+tmp/
+deploy/*.tar.gz
+deploy/服务器实况.md
+
 # 环境变量（含密钥）
 .env
 

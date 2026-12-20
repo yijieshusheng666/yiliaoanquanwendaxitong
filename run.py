@@ -1,8 +1,10 @@
-"""一键启动：生成数据 → 构建索引 → 启动 FastAPI（8000）+ 可选前端开发服务器。
+"""一键启动：启动前只做检查，不自动生成/覆盖知识库（P1-08）。
 
 用法：
-  python run.py                    # 启动 API + 自动打开 Vue 开发服务器（需先 npm install）
-  python run.py --api-only         # 仅启动 FastAPI（前端用 dist 静态产物或另行托管）
+  python -m app.cli.init_demo_data          # 首次本地演示：显式生成演示数据并构建索引
+  python -m app.cli.import_knowledge <dir>  # 生产：显式导入正式知识
+  python run.py                             # 启动 API + 前端开发服务器（需已初始化数据/索引）
+  python run.py --api-only                  # 仅启动 FastAPI（前端用 dist 静态产物）
 """
 from __future__ import annotations
 
@@ -12,29 +14,36 @@ import sys
 import threading
 
 
-def ensure_data():
-    from app.config import PDF_DIR
-    if not list(PDF_DIR.glob("*/*.pdf")):
-        print("[1/3] 生成知识库数据（说明书 PDF / 相互作用 CSV / 测试集）...")
-        from app.data.generate_data import main as gen_data
-        gen_data()
-    else:
-        print("[1/3] 数据已存在，跳过生成")
+def preflight() -> bool:
+    """检查配置/数据/索引/模型是否就绪；缺失时报告错误并退出，不自动生成演示数据。"""
+    errors = []
+    warnings = []
 
-
-def ensure_index():
+    from app.config import BASE_DIR, ONLINE_MODE, PDF_DIR, TEXT_DIR
     from app.core.index_versioning import index_is_ready
-    if index_is_ready():
-        print("[2/3] 向量索引已就绪，跳过构建")
-        return
-    print("[2/3] 构建向量索引（首次运行需下载 bge 模型，请耐心等待）...")
-    from app.core.retrieval import build_index
-    try:
-        n = build_index()
-    except RuntimeError as exc:
-        print(f"[2/3] 索引构建失败：{exc}")
-        sys.exit(1)
-    print(f"[2/3] 索引构建完成：{n} 个分块")
+
+    if not TEXT_DIR.exists() or not list(TEXT_DIR.glob("*.txt")):
+        errors.append(
+            "知识文档缺失：请先运行 python -m app.cli.init_demo_data（演示数据）"
+            "或 python -m app.cli.import_knowledge <目录>（正式知识）")
+    if not index_is_ready():
+        errors.append(
+            "向量索引未就绪：请运行 python -m app.cli.init_demo_data，"
+            "或启动后在管理后台显式重建索引")
+    demo_marker = BASE_DIR / "data" / "DEMO_DATA.json"
+    if demo_marker.exists():
+        warnings.append("当前知识库标记为演示数据（data/DEMO_DATA.json），不得作为正式临床知识库发布")
+    if not ONLINE_MODE:
+        warnings.append("未配置 LLM_API_KEY，将使用离线确定性模板（不支持附件智能分析）")
+
+    for w in warnings:
+        print(f"[警告] {w}")
+    if errors:
+        for e in errors:
+            print(f"[错误] {e}", file=sys.stderr)
+        return False
+    print("[检查] 数据与索引就绪")
+    return True
 
 
 def start_vite():
@@ -44,7 +53,6 @@ def start_vite():
     if not (frontend / "node_modules").exists():
         print("[3/3] frontend/node_modules 缺失，先执行 npm install ...")
         subprocess.run(["npm", "install"], cwd=frontend, check=True)
-    # 使用指定解释器执行 npm run dev（Windows npm.cmd）
     npm = "npm.cmd" if sys.platform == "win32" else "npm"
     print("[3/3] Vue 开发服务器启动中: http://localhost:5173")
     subprocess.run([npm, "run", "dev"], cwd=frontend)
@@ -62,8 +70,8 @@ def main():
     parser.add_argument("--api-only", action="store_true", help="仅启动 FastAPI（不带前端 dev server）")
     args = parser.parse_args()
 
-    ensure_data()
-    ensure_index()
+    if not preflight():
+        sys.exit(1)
 
     if args.api_only:
         start_api()

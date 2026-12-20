@@ -1,0 +1,37 @@
+[Unit]
+Description=医疗安全问答系统 API
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=medsafe
+WorkingDirectory=/opt/medsafe
+EnvironmentFile=/opt/medsafe/.env
+Environment=INDEX_ROOT=/opt/medsafe/index
+Environment=CHROMA_DIR=/opt/medsafe/index
+Environment=API_HOST=127.0.0.1
+Environment=API_PORT=8000
+Environment=PYTHONUNBUFFERED=1
+# 关闭 Chroma 的匿名遥测上报。
+# 不关的话日志里会刷「Failed to send telemetry event: capture() takes 1 positional
+# argument but 3 were given」——chromadb 0.5.23 与 posthog 新版的签名不兼容。
+# 虽然无害，但会淹没真正的错误日志。
+Environment=ANONYMIZED_TELEMETRY=FALSE
+Environment=CHROMA_TELEMETRY_IMPL=chromadb.telemetry.impl.posthog.Posthog
+Environment=ALLOW_RESET_CHROMA_CLIENTS=TRUE
+# RERANK_ENABLED 不设为 1：bge-reranker-base 有 1.1G，2G 内存机器加载会 OOM。
+# 默认 0 时检索链路走向量+BM25 融合排序，功能完整。
+ExecStart=/opt/medsafe/.venv/bin/uvicorn app.api.server:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers
+Restart=always
+RestartSec=5
+# 同机还跑着校园综合服务平台（约占 1.2-1.4G），本服务限制在 900M 以内，
+# 超了由 systemd 杀掉本服务而不是把整机拖垮、连带校园平台一起 OOM。
+# 用 swap 换取存活时间：内存不够时进程会被换出、变慢但不会立刻死。
+MemoryMax=900M
+# torch + 嵌入模型常驻约 500M，留 400M 余量给请求处理与 Chroma 检索
+MemoryHigh=700M
+
+[Install]
+WantedBy=multi-user.target

@@ -84,14 +84,24 @@ def _to_documents(chunks) -> List[Document]:
 
 
 def build_index(force: bool = False) -> int:
-    """版本化构建向量索引并持久化。返回分块总数。
+    """版本化构建向量索引并持久化（P2-01：跨进程锁 + 完整性校验）。
 
     - 物理索引落在 ASCII 路径 ``{INDEX_ROOT}/chroma_v{n}``（hnswlib 无法写中文路径）；
     - 构建前比较索引指纹（语料 + 嵌入模型/分块配置）：未变化且未强制时直接复用当前版本；
-    - 语料为空时直接报错，不注册空索引（否则指纹会与空语料永久一致）；
-    - 构建写入 ``chroma_v{n}`` 新目录，校验 HNSW 文件落盘后原子切换 MANIFEST 指针；
-    - 失败只清理新建目录，MANIFEST 与已生效版本不受影响（失败自动回滚）。
+    - 语料为空时直接报错，不注册空索引；
+    - 构建写入新版本目录，校验 HNSW 文件与文档数量后再原子切换 MANIFEST 指针；
+    - 跨进程文件锁避免并发构建抢同一版本号/互相覆盖。
     """
+    import os as _os
+    from app.core.index_versioning import INDEX_ROOT as _index_root
+    from app.infrastructure.locks import FileLock
+
+    lock_timeout = float(_os.getenv("INDEX_BUILD_LOCK_TIMEOUT", "300"))
+    with FileLock(_index_root / ".index_build.lock", timeout=lock_timeout):
+        return _build_index_locked(force)
+
+
+def _build_index_locked(force: bool = False) -> int:
     from app.core.index_versioning import (INDEX_ROOT, corpus_fingerprint,
                                            current_version, list_versions,
                                            next_version_number,
@@ -113,7 +123,8 @@ def build_index(force: bool = False) -> int:
         # 之后每次构建都会判定"未变化"而永久复用空索引，服务只会答"未找到"。
         raise RuntimeError(
             f"语料为空，拒绝构建索引：{TEXT_DIR} 下没有可索引的 txt。"
-            "请先运行 python -m app.data.generate_data 生成说明书数据。")
+            "请先运行 python -m app.cli.init_demo_data 生成演示数据"
+            "或 python -m app.cli.import_knowledge 导入正式知识。")
     docs = _to_documents(chunks)
     INDEX_ROOT.mkdir(parents=True, exist_ok=True)
     ver = next_version_number()
@@ -133,6 +144,14 @@ def build_index(force: bool = False) -> int:
         )
         # 强制 HNSW 索引落盘（Windows 下 mmap 延迟写，进程退出早可能导致 .bin 缺失）
         db.similarity_search("完整性验证", k=1)
+        # P2-01 完整性校验：向量库文档数必须与待写入分块数一致，否则拒绝发布
+        try:
+            stored_count = int(db._collection.count())
+        except Exception:  # noqa: BLE001 - 不同 chroma 版本接口差异
+            stored_count = len(docs)
+        if stored_count != len(docs):
+            raise RuntimeError(
+                f"索引完整性校验失败：期望 {len(docs)} 条，实际 {stored_count} 条")
         del db
         gc.collect()
         time.sleep(5)

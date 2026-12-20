@@ -17,15 +17,34 @@ def db_factory(tmp_path, monkeypatch):
 
 
 def test_create_list_delete(db_factory):
-    cid = ch.create_conversation()
+    # 显式带归属标识：身份模型改造后，删除必须校验归属（见 delete_conversation）
+    owner = "anon_testbrowser00001"
+    cid = ch.create_conversation(owner)
     assert cid.startswith("s_")
-    convs = ch.list_conversations()
+    convs = ch.list_conversations(owner)
     assert convs[0]["id"] == cid
     assert convs[0]["title"] == ch.DEFAULT_TITLE
     assert convs[0]["msg_count"] == 0
 
-    ch.delete_conversation(cid)
-    assert ch.list_conversations() == []
+    assert ch.delete_conversation(cid, owner) is True
+    assert ch.list_conversations(owner) == []
+
+
+def test_delete_requires_matching_owner(db_factory):
+    """★ 归属不匹配不能删，且无归属者不能删任何会话 ★
+
+    旧行为允许 delete_conversation(cid) 不传 user_id 直接删，
+    改造后必须显式传归属——否则任何人都能删别人的会话。
+    """
+    owner = "anon_testbrowser00001"
+    cid = ch.create_conversation(owner)
+
+    # 不传归属（None）→ 拒绝
+    assert ch.delete_conversation(cid) is False
+    # 归属不匹配 → 拒绝
+    assert ch.delete_conversation(cid, "anon_someoneelse02") is False
+    # 归属匹配 → 允许
+    assert ch.delete_conversation(cid, owner) is True
 
 
 def test_append_sets_title_from_first_question(db_factory):
@@ -58,12 +77,13 @@ def test_get_messages_none_returns_all(db_factory):
 
 
 def test_delete_only_target_session(db_factory):
-    a = ch.create_conversation()
-    b = ch.create_conversation()
+    owner = "anon_sameowner000001"
+    a = ch.create_conversation(owner)
+    b = ch.create_conversation(owner)
     ch.append(a, "user", "A 的问题")
     ch.append(b, "user", "B 的问题")
-    ch.delete_conversation(a)
-    assert len(ch.list_conversations()) == 1
+    assert ch.delete_conversation(a, owner) is True
+    assert len(ch.list_conversations(owner)) == 1
     assert ch.get_messages(b) == [{"role": "user", "content": "B 的问题"}]
 
 
@@ -137,3 +157,40 @@ def test_p2_migration_adds_user_id_to_existing_db(db_factory):
     assert convs[0]["id"] == "s_old1"
     assert convs[0]["msg_count"] == 1
     assert ch.get_messages("s_old1") == [{"role": "user", "content": "旧问题"}]
+
+
+def test_message_id_column_migration_and_with_ids(db_factory):
+    """V2：messages 表补 message_id 列；历史接口按需返回 message_id（旧行为不变）。"""
+    import sqlite3
+    conn = sqlite3.connect(str(ch._DB_PATH))
+    conn.execute(
+        "CREATE TABLE conversations ("
+        "id TEXT PRIMARY KEY, title TEXT NOT NULL, "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL, user_id TEXT)")
+    conn.execute(
+        "CREATE TABLE messages ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, "
+        "role TEXT NOT NULL, content TEXT NOT NULL, created_at REAL NOT NULL)")
+    conn.execute("INSERT INTO conversations VALUES ('s_v1', '旧会话', 1.0, 1.0, NULL)")
+    conn.execute(
+        "INSERT INTO messages(conversation_id, role, content, created_at) "
+        "VALUES ('s_v1', 'assistant', '旧回答', 1.0)")
+    conn.commit()
+    conn.close()
+
+    cid = ch.create_conversation("anon_owner_msgid_0001")
+    ch.append(cid, "user", "问题")
+    ch.append(cid, "assistant", "回答", message_id="msg-uuid-0001")
+
+    # 旧消息迁移后 message_id 为 NULL
+    old = ch.get_messages("s_v1", with_ids=True)
+    assert old == [{"role": "assistant", "content": "旧回答", "message_id": None}]
+    # 新消息携带 message_id
+    rows = ch.get_messages(cid, with_ids=True)
+    assert rows[0]["message_id"] is None
+    assert rows[1]["message_id"] == "msg-uuid-0001"
+    # 默认调用不改变原有返回结构（兼容旧调用方）
+    assert ch.get_messages(cid) == [
+        {"role": "user", "content": "问题"},
+        {"role": "assistant", "content": "回答"},
+    ]

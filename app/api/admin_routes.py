@@ -7,104 +7,62 @@
 
 鉴权：全部接口 require_admin（Bearer token，role=admin）。
 """
+import os
 import re
 from pathlib import Path
 from typing import List
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.config import TEXT_DIR
 from app.core import audit as audit_core
+from app.core import custom_models as custom_models_core
 from app.core import review as review_core
-from app.core.ingestion import SECTION_RE, chunk_document, parse_txt
+from app.core.ingestion import chunk_document, parse_txt
 from app.core.index_versioning import (current_version, index_is_ready,
                                        list_versions, resolve_index_dir, rollback)
 from app.api.user_routes import require_admin
-
-router = APIRouter(prefix="/api/admin", tags=["admin"])
-
-# 仅拦截路径穿越（/ \ ..）与 Windows 非法文件名字符，保留中文/括号等合法药名
-_INVALID_RE = re.compile(r'[/\\:*?"<>|]')
-
-# 标准章节白名单：录入非白名单章节仅告警不阻断（区别于镜像/preview 等权威章节）
-SECTION_WHITELIST = {
-    "成分", "性状", "适应症", "用法用量", "不良反应", "禁忌", "注意事项",
-    "特殊人群用药", "孕妇及哺乳期妇女用药", "儿童用药", "老年用药",
-    "药物相互作用", "药物过量", "药物相容性", "贮藏", "有效期",
-    "人工审核补充",  # 反馈回流产生的章节，需允许避免误报
-}
-# 必填章节：缺失则禁止保存，保证问答可溯源"治什么 / 怎么吃"
-REQUIRED_SECTIONS = ("适应症", "用法用量")
-_DDI_BODY_RE = re.compile(r"【药物相互作用】([\s\S]*?)(?=【|$)")
-DDI_RISK_RE = re.compile(r"（\s*风险\s*[：:]\s*(高|中|低)\s*）")
-
-DOC_TEMPLATE = (
-    "【适应症】用于敏感菌引起的感染，如呼吸道感染、泌尿道感染等。\n"
-    "【用法用量】成人一次0.5g，一日3次，饭后服用。\n"
-    "【不良反应】常见恶心、腹泻、皮疹；偶见过敏反应。\n"
-    "【禁忌】对本品任一成分过敏者禁用。\n"
-    "【注意事项】肝肾功能不全者慎用；服用期间避免饮酒。\n"
-    "【特殊人群用药】孕妇慎用；哺乳期妇女用药期间暂停哺乳。\n"
-    "【药物相互作用】甲硝唑胶囊（风险：中）：合用增强抗菌谱但增加胃肠道反应。；"
-    "丙磺舒片（风险：中）：抑制肾小管排泄，延长血药浓度。；"
-    "华法林钠片（风险：高）：增强抗凝作用，需监测INR。\n"
-    "【贮藏】密封，置阴凉干燥处保存。\n"
-)
+from app.infrastructure.rate_limit import check_rate_limit
+from app.knowledge.validation import (DOC_TEMPLATE, REQUIRED_SECTIONS,
+                                      SECTION_WHITELIST,
+                                      analyze_doc_completeness,
+                                      sanitize_document_name,
+                                      validate_doc_content,
+                                      validate_knowledge_document)
 
 
-def validate_doc_content(content: str) -> tuple[list[str], list[str]]:
-    """格式校验：返回 (errors, warnings)。errors 非空则禁止保存。"""
-    content = content or ""
-    errors: list[str] = []
-    warnings: list[str] = []
-    names = SECTION_RE.findall(content)
-    if not names:
-        errors.append("未识别到任何【章节】标记，请按标准模板使用 【章节名】内容 格式")
-    if content.count("【") != content.count("】"):
-        errors.append("【】数量不匹配，存在未闭合的章节标记")
-    for req in REQUIRED_SECTIONS:
-        if req not in names:
-            errors.append(f"缺少必填章节 【{req}】")
-    for sname in names:
-        if sname not in SECTION_WHITELIST:
-            warnings.append(f"章节 【{sname}】 不在标准白名单内，请核实命名")
-    m = _DDI_BODY_RE.search(content)
-    if m and (body := m.group(1).strip()):
-        for entry in re.split(r"[。；]", body):
-            entry = entry.strip()
-            if entry and not DDI_RISK_RE.search(entry):
-                warnings.append(
-                    f"药物相互作用条目「{entry[:16]}…」缺少（风险：高/中/低）标注")
-    return errors, warnings
+def _admin_rate_limit(request: Request, user: dict = Depends(require_admin)):
+    """管理接口按管理员身份限流（P1-07）。"""
+    allowed, retry = check_rate_limit(f"admin:{user['id']}", 120)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="管理接口请求过于频繁，请稍后再试",
+            headers={"Retry-After": str(max(1, retry))},
+        )
+
+
+router = APIRouter(prefix="/api/admin", tags=["admin"],
+                   dependencies=[Depends(_admin_rate_limit)])
 
 
 def _sanitize_name(name: str) -> str:
-    name = (name or "").strip()
-    if not name or ".." in name:
-        return ""
-    name = _INVALID_RE.sub("", name)
-    return name if 1 <= len(name) <= 64 else ""
-
-
-def analyze_doc_completeness(content: str) -> dict:
-    """章节完整性分析：找出标准章节中缺失必填/可选章节，供前端提醒"哪里没完善"。"""
-    present = [s for s in SECTION_RE.findall(content or "") if s in SECTION_WHITELIST]
-    present_set = set(present)
-    required_missing = [s for s in REQUIRED_SECTIONS if s not in present_set]
-    optional_missing = sorted(
-        s for s in SECTION_WHITELIST
-        if s not in present_set and s not in REQUIRED_SECTIONS and s != "人工审核补充")
-    return {"present": present,
-            "missing_required": required_missing,
-            "missing_optional": optional_missing,
-            "complete": not required_missing}
+    return sanitize_document_name(name)
 
 
 def _txt_path(name: str) -> Path:
     return TEXT_DIR / f"{name}.txt"
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    """先写临时文件再原子替换，避免写入中途失败破坏已有文档。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 class DocumentUpsert(BaseModel):
@@ -123,6 +81,26 @@ class BatchItem(BaseModel):
 
 class BatchImportReq(BaseModel):
     items: List[BatchItem]
+
+
+class CustomModelPayload(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    model: str
+    protocol: str = "auto"
+    api_version: str = ""
+    provider: str = "custom"
+    timeout: int = 45
+    activate: bool = True
+
+
+class CustomModelTestPayload(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    model_id: str = ""
+    protocol: str = "auto"
+    model: str = ""
+    api_version: str = ""
 
 
 # ---------------------------------------------------------------
@@ -150,19 +128,17 @@ async def upsert_document(req: DocumentUpsert, user: dict = Depends(require_admi
         return JSONResponse(status_code=400, content={
             "detail": "药品名不合法（1-64 位，仅中英文/数字/下划线/连字符）"})
     content = req.content or ""
-    if not content.strip():
-        return JSONResponse(status_code=400, content={"detail": "内容不能为空"})
-    errors, warnings = validate_doc_content(content)
-    if errors:
-        return JSONResponse(status_code=400, content={"detail": "；".join(errors)})
-    TEXT_DIR.mkdir(parents=True, exist_ok=True)
+    report = validate_knowledge_document(name, content)
+    if not report["valid"]:
+        return JSONResponse(status_code=400,
+                            content={"detail": "；".join(report["errors"])})
     path = _txt_path(name)
     existed = path.exists()
-    path.write_text(content, encoding="utf-8")
+    await run_in_threadpool(_atomic_write, path, content)
     audit_core.record("upsert_document", f"{'更新' if existed else '新增'}文档 {name}",
                       user_id=str(user["id"]), username=user["username"])
     return {"ok": True, "name": name, "existed": existed,
-            "warnings": warnings,
+            "warnings": report["warnings"],
             "hint": "索引尚未重建，请前往「索引管理」执行重建"}
 
 
@@ -201,45 +177,51 @@ async def analyze_document(req: DocumentOrganize, user: dict = Depends(require_a
 
 @router.post("/documents/batch-import")
 async def batch_import_documents(req: BatchImportReq, user: dict = Depends(require_admin)):
-    """批量导入多份药品文档（json：items=[{name, content}]）。逐份校验，一份失败不中断其他。"""
-    imported = 0
-    results: list = []
+    """批量导入多份药品文档（P2-07）：统一校验、统一报告；存在失败时 ok=False，
+    不把部分失败的数据误认为完整发布。"""
+    results: list = [None] * len(req.items)
     seen: set = set()
-    for it in req.items:
+    valid = []  # (index, name, content, report)
+    for i, it in enumerate(req.items):
         name = _sanitize_name(it.name)
-        content = (it.content or "").strip()
         if not name:
-            results.append({"name": it.name, "ok": False, "error": "药品名不合法，请重命名"})
+            results[i] = {"name": it.name, "ok": False,
+                          "error": "药品名不合法，请重命名"}
             continue
         if name in seen:
-            results.append({"name": name, "ok": False, "error": "清单内重名，请修改其中一个名称"})
+            results[i] = {"name": name, "ok": False,
+                          "error": "清单内重名，请修改其中一个名称"}
             continue
-        if not content:
-            results.append({"name": name, "ok": False, "error": "内容为空"})
-            continue
-        comp = analyze_doc_completeness(content)
-        if comp["missing_required"]:
-            results.append({
+        content = (it.content or "").strip()
+        report = validate_knowledge_document(name, content)
+        if not report["valid"]:
+            comp = report["completeness"]
+            results[i] = {
                 "name": name, "ok": False,
-                "error": "缺少必填章节 " + "、".join(comp["missing_required"]),
+                "error": "；".join(report["errors"]),
                 "missing_required": comp["missing_required"],
                 "missing_optional": comp["missing_optional"],
-            })
+            }
             continue
         seen.add(name)
+        valid.append((i, name, content, report))
+    imported = 0
+    for i, name, content, report in valid:
         path = _txt_path(name)
-        TEXT_DIR.mkdir(parents=True, exist_ok=True)
         existed = path.exists()
-        path.write_text(content, encoding="utf-8")
-        audit_core.record("batch_import", f"批量导入药品 {name}", user_id=str(user["id"]),
-                          username=user["username"])
+        await run_in_threadpool(_atomic_write, path, content)
+        audit_core.record("batch_import", f"批量导入药品 {name}",
+                          user_id=str(user["id"]), username=user["username"])
         imported += 1
-        results.append({"name": name, "ok": True, "existed": existed,
-                        "missing_optional": comp["missing_optional"]})
+        results[i] = {"name": name, "ok": True, "existed": existed,
+                      "missing_optional": report["completeness"]["missing_optional"],
+                      "warnings": report["warnings"]}
+    failed = len(req.items) - imported
     if imported:
-        audit_core.record("batch_import", f"批量导入完成，共 {imported} 份", user_id=str(user["id"]),
-                          username=user["username"])
-    return {"ok": True, "imported": imported, "results": results}
+        audit_core.record("batch_import", f"批量导入完成：成功 {imported} 份，失败 {failed} 份",
+                          user_id=str(user["id"]), username=user["username"])
+    return {"ok": failed == 0, "imported": imported, "failed": failed,
+            "results": results}
 
 
 @router.get("/documents/{name}")
@@ -314,16 +296,22 @@ class ReviewResolve(BaseModel):
 
 
 def _append_knowledge(drug: str, content: str, reviewed_by: str = "") -> bool:
-    """把管理员纠错后的知识以【人工审核补充】章节追加到药品文档，供重建索引后参与检索。"""
+    """把管理员纠错后的知识以【人工审核补充】章节追加到药品文档。
+
+    幂等：同一内容块已存在时不再重复追加；写入使用临时文件 + 原子替换。
+    """
     name = _sanitize_name(drug)
-    content = (content or "").strip()
+    content = (content or "").strip()[:50000]
     if not name or not content:
         return False
-    TEXT_DIR.mkdir(parents=True, exist_ok=True)
     path = _txt_path(name)
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     block = f"\n【人工审核补充】\n{content}\n"
-    path.write_text(text + block, encoding="utf-8")
+    if block in text:
+        audit_core.record("knowledge_reflow_skipped",
+                          f"纠错知识已存在，跳过重复回流 {name}", username=reviewed_by)
+        return True
+    _atomic_write(path, text + block)
     audit_core.record("knowledge_reflow", f"纠错知识回流到 {name}", username=reviewed_by)
     return True
 
@@ -342,11 +330,99 @@ async def resolve_review(review_id: int, req: ReviewResolve,
                             content={"detail": "status 只能是 resolved 或 ignored"})
     ok = review_core.resolve(review_id, req.status, req.note, user["username"])
     if not ok:
-        return JSONResponse(status_code=404, content={"detail": "审核项不存在"})
+        return JSONResponse(status_code=404, content={"detail": "审核项不存在或状态不允许"})
     reflowed = False
-    if req.status == "resolved":
-        reflowed = _append_knowledge(req.drug, req.content, user["username"])
-    audit_core.record("review", f"审核 {review_id} -> {req.status}",
+    already_applied = False
+    hint = ""
+    if req.status == "resolved" and (req.drug or "").strip() and (req.content or "").strip():
+        can_apply, already_applied = review_core.claim_reflow(review_id)
+        if already_applied:
+            reflowed = True
+            hint = "该审核项已完成回流（幂等，未重复写入知识文件）"
+        elif can_apply:
+            try:
+                reflowed = _append_knowledge(req.drug, req.content, user["username"])
+                if reflowed:
+                    review_core.mark_reflow_applied(review_id)
+                    hint = "已回流知识，请前往「索引管理」重建"
+                else:
+                    review_core.release_reflow(review_id)
+            except Exception:
+                review_core.release_reflow(review_id)
+                raise
+    audit_core.record("review", f"审核 {review_id} -> {req.status}" +
+                      ("（幂等重复回流）" if already_applied else ""),
                       user_id=str(user["id"]), username=user["username"])
     return {"ok": True, "reflowed": reflowed,
-            "hint": "已回流知识，请前往「索引管理」重建" if reflowed else ""}
+            "already_applied": already_applied, "hint": hint}
+
+
+# ---------------------------------------------------------------
+# 自定义模型（OpenAI 兼容接口）
+# ---------------------------------------------------------------
+@router.get("/models")
+async def list_custom_models(user: dict = Depends(require_admin)):
+    """本地模型列表：API Key 只返回末四位提示，不回传明文。"""
+    return custom_models_core.list_models()
+
+
+@router.post("/models/test")
+async def test_custom_model(req: CustomModelTestPayload,
+                            user: dict = Depends(require_admin)):
+    """测试 OpenAI 兼容接口并拉取 /models；只读，不落盘。"""
+    try:
+        return await run_in_threadpool(
+            custom_models_core.test_connection, req.base_url, req.api_key, req.model_id,
+            req.protocol, req.model, req.api_version)
+    except custom_models_core.ModelError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@router.post("/models")
+async def create_custom_model(req: CustomModelPayload,
+                              user: dict = Depends(require_admin)):
+    try:
+        result = await run_in_threadpool(
+            custom_models_core.add_model, req.base_url, req.api_key, req.model,
+            req.protocol, req.api_version, req.provider, req.timeout, req.activate)
+    except custom_models_core.ModelError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    audit_core.record("custom_model", f"新增模型 {req.model}",
+                      user_id=str(user["id"]), username=user["username"])
+    return {"ok": True, "model": result}
+
+
+@router.put("/models/{model_id}")
+async def update_custom_model(model_id: str, req: CustomModelPayload,
+                              user: dict = Depends(require_admin)):
+    try:
+        result = await run_in_threadpool(
+            custom_models_core.update_model, model_id, req.base_url,
+            req.api_key, req.model, req.protocol, req.api_version, req.timeout)
+    except custom_models_core.ModelError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    audit_core.record("custom_model", f"更新模型 {req.model}",
+                      user_id=str(user["id"]), username=user["username"])
+    return {"ok": True, "model": result}
+
+
+@router.delete("/models/{model_id}")
+async def remove_custom_model(model_id: str, user: dict = Depends(require_admin)):
+    try:
+        result = await run_in_threadpool(custom_models_core.delete_model, model_id)
+    except custom_models_core.ModelError as exc:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+    audit_core.record("custom_model", f"删除模型 {model_id}",
+                      user_id=str(user["id"]), username=user["username"])
+    return result
+
+
+@router.post("/models/{model_id}/activate")
+async def activate_custom_model(model_id: str, user: dict = Depends(require_admin)):
+    try:
+        result = await run_in_threadpool(custom_models_core.activate_model, model_id)
+    except custom_models_core.ModelError as exc:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+    audit_core.record("custom_model", f"切换当前模型 {model_id}",
+                      user_id=str(user["id"]), username=user["username"])
+    return result

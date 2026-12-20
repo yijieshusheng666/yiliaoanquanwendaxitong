@@ -33,6 +33,26 @@ API_PORT = int(os.getenv("API_PORT", "8000"))
 UI_PORT = int(os.getenv("UI_PORT", "7860"))
 API_BASE_URL = os.getenv("API_BASE_URL", f"http://127.0.0.1:{API_PORT}")
 
+# ---------- 访问安全 / 请求边界（P1-07 / P2-09） ----------
+# CORS 白名单：逗号分隔；默认仅本地前端开发/预览端口，禁止通配符
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,"
+        "http://localhost:8000,http://127.0.0.1:8000",
+    ).split(",")
+    if origin.strip()
+]
+MAX_QUESTION_CHARS = int(os.getenv("MAX_QUESTION_CHARS", "2000"))
+MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))
+MAX_HISTORY_MESSAGE_LENGTH = int(os.getenv("MAX_HISTORY_MESSAGE_LENGTH", "2000"))
+# 限流开关与初始策略（多实例部署需替换为共享存储，见 infrastructure/rate_limit.py）
+RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "1") == "1"
+CHAT_RATE_LIMIT_PER_MINUTE = int(os.getenv("CHAT_RATE_LIMIT_PER_MINUTE", "5"))
+FEEDBACK_RATE_LIMIT_PER_MINUTE = int(os.getenv("FEEDBACK_RATE_LIMIT_PER_MINUTE", "5"))
+LOGIN_RATE_LIMIT_PER_MINUTE = int(os.getenv("LOGIN_RATE_LIMIT_PER_MINUTE", "10"))
+
 # ---------- 检索 ----------
 # 嵌入模型：优先使用本地 models/bge-small-zh-v1.5（离线可用），否则走远程 BAAI/bge-small-zh-v1.5
 LOCAL_EMBED_DIR = BASE_DIR / "models" / "bge-small-zh-v1.5"
@@ -69,6 +89,25 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1")
 LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-chat")
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.2"))
+
+# 备用模型：主模型限流/不可用时自动降级到它。
+# 智谱的 flash 系列经常返回 429（错误码 1305「该模型当前访问量过大」），
+# 实测 glm-4.7-flash 的限流比 4.5 紧得多。若无降级，用户提问会直接报错。
+LLM_MODEL_FALLBACK = os.getenv("LLM_MODEL_FALLBACK", "").strip()
+
+# 主模型遇到限流时的重试次数（指数退避）。
+# 默认 1 次：智谱 flash 限流时重试往往是白等——连续 429 说明配额已满，
+# 重试只会让用户多等一轮，不如尽快切到备用模型。
+LLM_RETRY_TIMES = int(os.getenv("LLM_RETRY_TIMES", "1"))
+
+# Agent 单次执行的总预算（秒）。
+# ReAct 要跑多轮 LLM，每轮各自有超时；给整个执行加一个硬上限，
+# 避免某一轮挂住导致整体无限拖长。
+AGENT_TIMEOUT = int(os.getenv("AGENT_TIMEOUT", "90"))
+
+# 单次 LLM 请求超时（秒）。
+# 60s 太松（回答早就该出来了）、25s 太紧（长用药说明会被截断），取 45s。
+LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "45"))
 
 # 是否在线模式：有 API Key 走大模型，否则走确定性离线模板（演示/评测）
 ONLINE_MODE = bool(LLM_API_KEY)

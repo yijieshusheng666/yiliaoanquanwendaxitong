@@ -15,6 +15,7 @@ from typing import Dict, List
 
 from app.config import DISCLAIMER
 from app.core.interaction_db import risk_text
+from app.medical.evidence_engine import build_evidence_item
 
 # 问题关键词 -> 目标章节
 KW_TO_SECTION = [
@@ -61,19 +62,39 @@ def _sort_docs(docs: List, question: str, section: str | None) -> List:
 
 
 def offline_answer(question: str, docs: List, hits: List[Dict], is_interaction: bool):
-    """返回 (answer_text, sources)。answer_text 中 [n] 对应 sources 序号（1 起）。"""
+    """返回 (answer_text, sources)。answer_text 中 [n] 对应 sources 序号（1 起）。
+
+    P1-03：相互作用结论必须引用 DDI 自身的证据对象（source_type=ddi_database），
+    不能把说明书的 sources[0] 冒充成 DDI 依据；多条相互作用记录使用递增引用编号。
+    """
     section = pick_section(question)
     # 统一按「药品名匹配 > 目标章节匹配 > 相关性」排序，保证引用编号与展示来源一致
     ordered = _sort_docs(docs, question, section)
-    sources = [{
-        "drug": d.metadata["drug"],
-        "section": d.metadata["section"],
-        "text": d.metadata.get("text", d.page_content),
-    } for d in ordered[:8]]
+    doc_sources = []
+    for d in ordered[:8]:
+        meta = d.metadata
+        doc_sources.append(build_evidence_item(
+            drug=meta["drug"],
+            section=meta.get("section", ""),
+            text=meta.get("text", d.page_content),
+        ))
 
     lines = []
     if is_interaction:
         if hits:
+            # DDI 证据独立成组：第 i 条相互作用对应引用 [i]
+            sources = []
+            for r in hits[:8]:
+                drug = f"{r['drug_a']} / {r['drug_b']}"
+                text = (f"风险等级：{r['risk_level']}（{risk_text(r['risk_level'])}）。"
+                        f"{r['description']}")
+                sources.append(build_evidence_item(
+                    drug=drug,
+                    section="药物相互作用数据库",
+                    text=text,
+                    title="药物相互作用数据库",
+                    source_type="ddi_database",
+                ))
             r = hits[0]
             lines.append(
                 f"根据药物相互作用数据库，**{r['drug_a']}** 与 **{r['drug_b']}** 存在"
@@ -89,12 +110,14 @@ def offline_answer(question: str, docs: List, hits: List[Dict], is_interaction: 
                 extra = hits[1]
                 lines.append(
                     f"此外，{extra['drug_a']} 与 {extra['drug_b']} 也存在"
-                    f"【{risk_text(extra['risk_level'])}】相互作用[1]：{extra['description']}")
+                    f"【{risk_text(extra['risk_level'])}】相互作用[2]：{extra['description']}")
         else:
+            sources = doc_sources
             names = "、".join(doc_names(docs) or ["相关药物"])
             lines.append(f"检索到的说明书资料中未发现关于{names}的明确相互作用记录[1]。")
             lines.append("建议咨询药师或医生后再决定是否合用。")
     elif ordered:
+        sources = doc_sources
         drug = ordered[0].metadata["drug"]
         lines.append(f"根据 **{drug}** 说明书：")
         shown, count = set(), 0
@@ -114,6 +137,7 @@ def offline_answer(question: str, docs: List, hits: List[Dict], is_interaction: 
                 bullet_idx += 1
                 lines[idx] = line + f" [{bullet_idx}]"
     else:
+        sources = doc_sources
         lines.append("说明书资料中未找到与该问题直接相关的信息[1]。")
         lines.append("如需了解具体药品，请提供药品名称。")
     answer = "\n".join(lines) + DISCLAIMER
