@@ -25,6 +25,9 @@ SKIPPED = "skipped"
 # 终态：不再变化的阶段/工具结果（前端用于统计进度）
 TERMINAL_STATUSES = (COMPLETED, WARNING, FAILED, SKIPPED)
 
+# 统一状态集合（后端校验与前端类型保持一致）
+REASONING_STATUSES = {RUNNING, COMPLETED, WARNING, FAILED, SKIPPED}
+
 # 事件类型
 EVENT_STAGE = "stage"
 EVENT_TOOL = "tool"
@@ -32,6 +35,16 @@ EVENT_EVIDENCE = "evidence"
 EVENT_SAFETY = "safety"
 EVENT_VERIFICATION = "verification"
 EVENT_ERROR = "error"
+
+# 统一事件类型集合（沿用 V2 已落库的事件类型，兼容历史轨迹）
+REASONING_EVENT_TYPES = {
+    EVENT_STAGE,
+    EVENT_TOOL,
+    EVENT_EVIDENCE,
+    EVENT_SAFETY,
+    EVENT_VERIFICATION,
+    EVENT_ERROR,
+}
 
 
 def utcnow_iso() -> str:

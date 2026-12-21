@@ -3,6 +3,8 @@ import { getToken } from './http'
 import { api } from './http'
 import type { DualForms, EventPayload, Source } from '@/types'
 
+export type ChatMode = 'quick' | 'professional'
+
 export interface ChatRequest {
   question: string
   session_id?: string
@@ -11,6 +13,8 @@ export interface ChatRequest {
   files?: File[]
   /** 当前问答选择的已添加模型 id；为空表示跟随系统默认模型 */
   model_id?: string
+  /** 后端执行模式：快速仅降低一般问题检索深度，不影响安全检查 */
+  mode: ChatMode
   /** 用于切换会话/新建会话时取消旧的流式请求（P2-04） */
   signal?: AbortSignal
 }
@@ -34,6 +38,7 @@ export async function streamChat(
     form.append('history', JSON.stringify(req.history || []))
     form.append('stream', 'true')
     form.append('model_id', req.model_id || '')
+    form.append('mode', req.mode)
     for (const file of req.files) {
       form.append('files', file, file.name)
     }
@@ -46,6 +51,7 @@ export async function streamChat(
       history: req.history,
       stream: true,
       model_id: req.model_id || '',
+      mode: req.mode,
     })
   }
 

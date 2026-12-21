@@ -29,7 +29,8 @@ _SCHEMA_SQL = (
     "status TEXT NOT NULL,"
     "protocol_version TEXT NOT NULL DEFAULT 'v2',"
     "started_at TEXT NOT NULL,"
-    "completed_at TEXT)",
+    "completed_at TEXT,"
+    "duration_ms INTEGER)",
     "CREATE INDEX IF NOT EXISTS idx_reasoning_traces_conv "
     "ON reasoning_traces(conversation_id)",
     "CREATE TABLE IF NOT EXISTS reasoning_events ("
@@ -94,6 +95,10 @@ class ReasoningRepository:
         conn.row_factory = sqlite3.Row
         for stmt in _SCHEMA_SQL:
             conn.execute(stmt)
+        # 兼容 V2 旧库：推理耗时字段为增量列，缺失时自动补齐
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(reasoning_traces)")}
+        if "duration_ms" not in cols:
+            conn.execute("ALTER TABLE reasoning_traces ADD COLUMN duration_ms INTEGER")
         conn.commit()
         return conn
 
@@ -200,13 +205,15 @@ class ReasoningRepository:
                 conn.close()
 
     def finish_trace(self, trace_id: str, status: str,
-                     completed_at: str) -> None:
+                     completed_at: str,
+                     duration_ms: Optional[int] = None) -> None:
         with _LOCK:
             conn = self._connect()
             try:
                 conn.execute(
-                    "UPDATE reasoning_traces SET status=?, completed_at=? WHERE id=?",
-                    (status, completed_at, trace_id),
+                    "UPDATE reasoning_traces SET status=?, completed_at=?, "
+                    "duration_ms=? WHERE id=?",
+                    (status, completed_at, duration_ms, trace_id),
                 )
                 conn.commit()
             finally:
@@ -297,6 +304,7 @@ class ReasoningRepository:
             "protocol_version": row["protocol_version"],
             "started_at": row["started_at"],
             "completed_at": row["completed_at"],
+            "duration_ms": row["duration_ms"],
             "events": [
                 {
                     "id": e["id"],

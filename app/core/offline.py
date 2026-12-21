@@ -77,6 +77,7 @@ def offline_answer(question: str, docs: List, hits: List[Dict], is_interaction: 
             drug=meta["drug"],
             section=meta.get("section", ""),
             text=meta.get("text", d.page_content),
+            chunk_id=meta.get("chunk_id") or None,
         ))
 
     lines = []

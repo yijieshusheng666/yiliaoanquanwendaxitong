@@ -1,5 +1,5 @@
 import { api } from './http'
-import type { Conversation } from '@/types'
+import type { Conversation, MessageEvidenceMetadata } from '@/types'
 
 export function listConversations() {
   return api.get<{ conversations: Conversation[] }>('/api/conversations')
@@ -17,7 +17,12 @@ export function getHistory(sessionId: string, limit = 0, signal?: AbortSignal) {
   const q = limit > 0 ? `?session_id=${sessionId}&limit=${limit}` : `?session_id=${sessionId}`
   return api.get<{
     session_id: string
-    history: { role: string; content: string; message_id?: string | null }[]
+    history: {
+      role: string
+      content: string
+      message_id?: string | null
+      metadata?: MessageEvidenceMetadata | null
+    }[]
   }>(`/api/history${q}`, signal ? { signal } : undefined)
 }
 

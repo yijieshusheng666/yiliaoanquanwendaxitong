@@ -1,9 +1,50 @@
 // 与后端 SSE 事件协议、REST 返回结构对应的类型定义
 
+import type { AnswerCitation, EvidenceBoundingBox } from './evidence'
+
+export type {
+  AnswerCitation,
+  CitationStatus,
+  DocumentContentPayload,
+  EvidenceBoundingBox,
+  EvidenceDetail,
+  EvidenceDocumentInfo,
+  EvidenceLocation,
+  MessageEvidenceMetadata,
+} from './evidence'
+
 export interface Source {
   drug: string
   section: string
   text: string
+  /* ---------- 证据级引用字段（后端按 SQLite 定位库补全） ---------- */
+  source_id?: string
+  title?: string
+  source_type?: string
+  organization?: string
+  version?: string | null
+  evidence_level?: string
+  verified?: boolean
+  evidence_id?: string
+  chunk_id?: string
+  document_id?: string
+  document_name?: string | null
+  document_version?: string | null
+  document_hash?: string | null
+  document_format?: string | null
+  section_title?: string
+  page_number?: number | null
+  start_offset?: number | null
+  end_offset?: number | null
+  line_start?: number | null
+  line_end?: number | null
+  bounding_boxes?: EvidenceBoundingBox[]
+  location_available?: boolean
+  document_url?: string | null
+  content_url?: string | null
+  snippet?: string
+  content?: string
+  [key: string]: unknown
 }
 
 export interface Citation {
@@ -12,6 +53,8 @@ export interface Citation {
   out_of_range: number[]
   missing_anchor: number[]
   sources_empty: boolean
+  unsupported?: number[]
+  warnings?: string[]
 }
 
 /* ---------- V2 可追溯推理 ---------- */
@@ -35,6 +78,19 @@ export interface ReasoningEvidenceItem {
   content_hash?: string
   version?: string | null
   created_at?: string
+}
+
+/** 可用于原文定位的证据对象（扩展现有推理证据，不另建一套体系）。 */
+export interface EvidenceItem extends ReasoningEvidenceItem {
+  source_name?: string
+  section?: string
+  text?: string
+  document_id?: string
+  document_version_id?: string
+  page_number?: number
+  start_offset?: number
+  end_offset?: number
+  source_hash?: string
 }
 
 /** 单条推理事件（实时 SSE 与历史回放使用同一结构） */
@@ -66,6 +122,8 @@ export interface ReasoningTrace {
   protocol_version: string
   started_at: string
   completed_at?: string | null
+  /** 后端 Recorder 记录的真实推理耗时（毫秒） */
+  duration_ms?: number | null
   events: ReasoningEvent[]
   evidence?: ReasoningEvidenceItem[]
 }
@@ -95,6 +153,10 @@ export interface ChatMessage {
   attachments?: MessageAttachment[]
   sources?: Source[]
   citation?: Citation
+  /** 证据级引用：答案 [n] 与 evidence_id 的绑定及逐条核验状态 */
+  citations?: AnswerCitation[]
+  /** 仅 done 事件 / 历史已完成消息置 true；中断或失败不标记引用完整 */
+  citationComplete?: boolean
   emergency?: boolean
   noMatch?: boolean
   pending?: boolean
@@ -117,6 +179,10 @@ export interface ChatMessage {
   parentUserId?: string
   /** 推理记录是否已真正持久化（false 时前端提示未保存到历史） */
   reasoningPersisted?: boolean | null
+  /** 推理耗时（毫秒）：done 事件下发或历史轨迹恢复得到 */
+  reasoningDurationMs?: number
+  /** 推理状态：failed / interrupted 用于区分异常与主动取消 */
+  reasoningStatus?: ReasoningStatus | 'interrupted'
 }
 
 /** F6 双形态（后端 /api/render 返回） */
@@ -162,6 +228,7 @@ export interface EventPayload {
   content?: string
   sources?: Source[]
   citation?: Citation
+  citations?: AnswerCitation[]
   keyword?: string
   path?: string
   mode?: string
@@ -177,6 +244,8 @@ export interface EventPayload {
   trace_id?: string
   message_id?: string
   reasoning_persisted?: boolean
+  reasoning_duration_ms?: number
+  reasoning_status?: ReasoningStatus | 'interrupted'
   /** 推理事件字段（type=reasoning） */
   id?: string
   sequence?: number

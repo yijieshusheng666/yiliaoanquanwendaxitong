@@ -1,11 +1,13 @@
 """用户可见的推理阶段定义。"""
 STAGES = {
     "understanding": "问题理解",
-    "retrieval": "知识检索",
-    "safety": "安全检查",
-    "analysis": "证据分析",
-    "verification": "答案验证",
-    "answer": "生成回答",
+    "classification": "问题分类",
+    "retrieval": "医学知识检索",
+    "analysis": "医学信息分析",
+    "tool": "医学工具调用",
+    "safety": "医疗安全检查",
+    "verification": "引用与安全核验",
+    "answer": "答案生成",
 }
 
 

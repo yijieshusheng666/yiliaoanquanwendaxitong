@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 from contextlib import asynccontextmanager
+from http.cookies import SimpleCookie
 from typing import List, Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, Request
@@ -20,6 +21,9 @@ from app.config import (BASE_DIR, CORS_ORIGINS, HISTORY_TURNS,
                         MAX_QUESTION_CHARS, TEXT_DIR)
 from app import __version__
 from app.api.admin_routes import router as admin_router
+from app.api.evidence_routes import router as evidence_router
+from app.api.knowledge_routes import router as knowledge_router
+from app.api.product_routes import router as product_router
 from app.api.reasoning import router as reasoning_router
 from app.api.user_routes import get_optional_user, router as user_router
 from app.core import audit as audit_core
@@ -54,6 +58,16 @@ async def lifespan(_: FastAPI):
     setup_logging()
     logger.info("医疗安全问答系统 API 启动中...")
 
+    # 增量业务库迁移只建表，不写入知识库/演示数据；失败则拒绝启动。
+    try:
+        from app.db.migrate import migrate
+        applied = migrate()
+        if applied:
+            logger.info("业务库已应用迁移: %s", ", ".join(applied))
+    except Exception as exc:  # noqa: BLE001
+        logger.error("业务库迁移失败: %s", exc)
+        raise
+
     # 管理员不再自动创建：只检查是否已通过独立命令初始化
     try:
         from app.core import auth as auth_core
@@ -80,6 +94,20 @@ async def lifespan(_: FastAPI):
     if demo_marker.exists():
         logger.warning("当前知识库为演示数据（%s），不得作为正式临床知识库发布",
                        demo_marker)
+    # 证据级引用：启动时幂等同步原文定位库（文件未变化会跳过；失败不阻断问答）
+    try:
+        from app.evidence.store import sync_documents
+        summary = sync_documents()
+        logger.info("证据定位库就绪: %s", summary)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("证据定位库同步失败（引用定位降级为不可用）: %s", exc)
+    # 产品库文档目录：写入 TXT/PDF 分块的稳定 ID、页码与偏移（失败不阻断问答）
+    try:
+        from app.services.knowledge_service import sync_knowledge_catalog
+        catalog = sync_knowledge_catalog()
+        logger.info("知识中心文档目录就绪: %s", catalog)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("知识中心文档目录同步失败（文档列表降级为不可用）: %s", exc)
     yield
 
 
@@ -99,6 +127,9 @@ app = FastAPI(
 app.include_router(user_router)
 app.include_router(admin_router)
 app.include_router(reasoning_router)
+app.include_router(evidence_router)
+app.include_router(product_router)
+app.include_router(knowledge_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -109,22 +140,55 @@ app.add_middleware(
 )
 
 
-@app.middleware("http")
-async def anonymous_identity_middleware(request: Request, call_next):
-    """P1-06：游客匿名身份持久化到 HttpOnly Cookie（兼容旧 X-Anon-Id 头）。"""
-    cookie_value = request.cookies.get(ANONYMOUS_COOKIE, "")
-    header_value = request.headers.get("X-Anon-Id", "")
-    anon, should_set = resolve_anonymous_id(cookie_value, header_value)
-    request.state.anonymous_id = anon
-    response = await call_next(request)
-    if should_set or cookie_value != anon:
-        secure = (request.url.scheme == "https" or
-                  request.headers.get("x-forwarded-proto", "").lower() == "https")
-        response.set_cookie(
-            key=ANONYMOUS_COOKIE, value=anon, httponly=True, secure=secure,
-            samesite="lax", max_age=ANONYMOUS_COOKIE_MAX_AGE, path="/",
-        )
-    return response
+class AnonymousIdentityMiddleware:
+    """P1-06：游客匿名身份持久化到 HttpOnly Cookie（兼容旧 X-Anon-Id 头）。
+
+    使用纯 ASGI 中间件而不是 BaseHTTPMiddleware：后者会在流式响应与
+    同步阻塞调用之间缓存 SSE 分块，导致推理过程无法实时推送到前端。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        cookie_value = request.cookies.get(ANONYMOUS_COOKIE, "")
+        header_value = request.headers.get("X-Anon-Id", "")
+        anon, should_set = resolve_anonymous_id(cookie_value, header_value)
+        scope.setdefault("state", {})["anonymous_id"] = anon
+
+        if should_set or cookie_value != anon:
+            secure = (
+                scope.get("scheme") == "https"
+                or request.headers.get("x-forwarded-proto", "").lower() == "https"
+            )
+            cookie = SimpleCookie()
+            cookie[ANONYMOUS_COOKIE] = anon
+            morsel = cookie[ANONYMOUS_COOKIE]
+            morsel["httponly"] = True
+            morsel["samesite"] = "lax"
+            morsel["path"] = "/"
+            morsel["max-age"] = str(ANONYMOUS_COOKIE_MAX_AGE)
+            if secure:
+                morsel["secure"] = True
+            cookie_header = morsel.OutputString().encode("latin-1")
+
+            async def send_with_cookie(message):
+                if message["type"] == "http.response.start":
+                    headers = list(message.get("headers", []))
+                    headers.append((b"set-cookie", cookie_header))
+                    message = {**message, "headers": headers}
+                await send(message)
+
+            await self.app(scope, receive, send_with_cookie)
+            return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(AnonymousIdentityMiddleware)
 
 
 def _request_anon_id(request: Request, x_anon_id: str = "") -> str:
@@ -152,6 +216,7 @@ class ChatRequest(BaseModel):
     stream: bool = True
     session_id: str = ""  # 显式会话 ID；缺省时不落盘历史
     model_id: str = Field(default="", max_length=64)  # 问答页模型选择框选中的自定义模型 id
+    mode: Literal["quick", "professional"] = "quick"  # 执行模式，不影响安全护栏
 
 
 class FeedbackRequest(BaseModel):
@@ -219,15 +284,29 @@ def _sanitize_client_history(raw) -> List[dict]:
     return cleaned[-MAX_HISTORY_MESSAGES:]
 
 
+def _answer_metadata(ev: dict) -> dict:
+    """从 sources / done 事件提取需要随助手消息持久化的证据引用信息。"""
+    meta: dict = {}
+    if ev.get("sources"):
+        meta["sources"] = ev.get("sources")
+    if ev.get("citation") is not None:
+        meta["citation"] = ev.get("citation")
+    if ev.get("citations"):
+        meta["citations"] = ev.get("citations")
+    return meta
+
+
 def _sse(question: str, history: List[dict], sid: str = "",
-         attachment_context: str = "", owner: str = "", model_id: str = ""):
+         attachment_context: str = "", owner: str = "", model_id: str = "",
+         mode: str = "quick"):
     async def gen():
         text = ""
         done_message_id = ""
+        assistant_meta: dict = {}
         async for ev in answer_stream(
                 question, history, conversation_id=sid,
                 attachment_context=attachment_context,
-                model_id=model_id):
+                model_id=model_id, mode=mode):
             etype = ev.get("type")
             if etype == "emergency":
                 # 护栏回复不是 token 流，必须单独取，否则急症回答不落盘
@@ -239,6 +318,16 @@ def _sse(question: str, history: List[dict], sid: str = "",
                 if not text:
                     # 仅 token 全空时兜底（如流式途中报错）：避免用错误文案覆盖已有片段
                     text = ev.get("answer", "")
+                # 以 done 事件的最终引用信息为准（错误/护栏路径 sources 为空）
+                meta = _answer_metadata(ev)
+                if meta:
+                    assistant_meta = meta
+                elif ev.get("path") in ("error", "guardrail"):
+                    assistant_meta = {}
+            elif etype == "sources":
+                meta = _answer_metadata(ev)
+                if meta:
+                    assistant_meta = meta
             yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
         # 流式结束后落盘助手回复，并绑定推理轨迹使用的 message_id
         if sid and text:
@@ -247,6 +336,8 @@ def _sse(question: str, history: List[dict], sid: str = "",
                 kwargs["message_id"] = done_message_id
             if owner:
                 kwargs["owner"] = owner
+            if assistant_meta:
+                kwargs["metadata"] = assistant_meta
             append(sid, "assistant", text, **kwargs)
 
     return StreamingResponse(
@@ -316,6 +407,7 @@ async def chat(request: Request,
         session_id = str(form.get("session_id", "") or "")
         stream = str(form.get("stream", "true")).lower() in ("true", "1", "yes")
         model_id = str(form.get("model_id", "") or "").strip()[:64]
+        mode = str(form.get("mode", "quick") or "quick").strip()
         try:
             history = json.loads(str(form.get("history", "[]") or "[]"))
         except json.JSONDecodeError:
@@ -344,6 +436,11 @@ async def chat(request: Request,
         stream = req.stream
         history = req.history
         model_id = req.model_id.strip()
+        mode = req.mode
+
+    if mode not in ("quick", "professional"):
+        return JSONResponse(status_code=400,
+                            content={"detail": "不支持的问答模式"})
 
     # 2. 校验问题：只上传附件不写文字时使用默认提问
     if not question and not uploaded_files:
@@ -415,13 +512,13 @@ async def chat(request: Request,
     if stream:
         return _sse(display_question, history, sid,
                     attachment_context=attachment_context, owner=uid or "",
-                    model_id=selected_model_id)
+                    model_id=selected_model_id, mode=mode)
 
     events = []
     async for ev in answer_stream(display_question, history,
                                   conversation_id=sid,
                                   attachment_context=attachment_context,
-                                  model_id=selected_model_id):
+                                  model_id=selected_model_id, mode=mode):
         events.append(ev)
     answer = _events_to_result(events)
     if sid and isinstance(answer, dict):
@@ -435,6 +532,13 @@ async def chat(request: Request,
                 kwargs["message_id"] = done_mid
             if uid:
                 kwargs["owner"] = uid
+            meta = _answer_metadata(done_ev)
+            if not meta:
+                src_ev = next(
+                    (e for e in events if e.get("type") == "sources"), {})
+                meta = _answer_metadata(src_ev)
+            if meta:
+                kwargs["metadata"] = meta
             append(sid, "assistant", text, **kwargs)
     return answer
 
@@ -498,7 +602,7 @@ async def history(request: Request, session_id: str = "", limit: int = 0,
                             content={"detail": "无权访问该会话"})
     turns = min(limit, MAX_HISTORY_MESSAGES) if limit > 0 else None
     return {"session_id": sid,
-            "history": get_messages(sid, turns, with_ids=True)}
+            "history": get_messages(sid, turns, with_ids=True, with_meta=True)}
 
 
 @app.post("/api/render")

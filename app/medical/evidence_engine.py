@@ -46,7 +46,7 @@ def build_evidence_item(
         f"{stype}::{drug or doc_title}::{section or 'general'}::{chunk}"
     )
     snippet = (text or "").strip()
-    return {
+    item: Dict[str, Any] = {
         "source_id": sid,
         "document_id": f"{stype}:{drug or doc_title}",
         "title": doc_title,
@@ -63,7 +63,36 @@ def build_evidence_item(
         "drug": drug or doc_title,
         "section": section,
         "text": text or "",
+        # 证据级引用字段（方案第三节；定位信息由 evidence 定位库补全）
+        "evidence_id": "ev_" + chunk,
+        "document_name": None,
+        "document_version": None,
+        "document_hash": None,
+        "document_format": None,
+        "section_title": section,
+        "page_number": None,
+        "start_offset": None,
+        "end_offset": None,
+        "line_start": None,
+        "line_end": None,
+        "bounding_boxes": [],
+        "location_available": False,
+        "document_url": None,
+        "content_url": None,
     }
+    # 补全原文定位（SQLite 定位库未就绪 / 非说明书来源时保持无定位，不伪造）
+    try:
+        from app.evidence.resolver import enrich_evidence_source
+        enrich_evidence_source(item)
+    except Exception:  # noqa: BLE001 - 定位补全失败不影响问答与引用校验
+        pass
+    if source_id is None:
+        # 定位成功时 chunk_id 可能替换为库中规范 ID，统一重算 source_id 保持稳定
+        item["source_id"] = (
+            f"{stype}::{drug or doc_title}::{section or 'general'}::"
+            f"{item.get('chunk_id') or chunk}"
+        )
+    return item
 
 
 def assign_citation_numbers(evidence: Iterable[Dict[str, Any]]) -> Dict[str, int]:

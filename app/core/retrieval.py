@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import logging
 import re
 import shutil
@@ -74,12 +75,43 @@ def _to_documents(chunks) -> List[Document]:
     for c in chunks:
         # page_content 拼接药品名与章节，提升检索相关性
         page_content = f"{c['drug']}【{c['section']}】{c['text']}"
-        docs.append(Document(page_content=page_content, metadata={
+        # 证据定位基础元数据（方案第四节 2）：Chroma 只存关联标识与基础位置，
+        # 完整坐标/偏移仍以 SQLite 定位库为准（按 chunk_id 查询）。
+        chunk_id = c.get("chunk_id") or (
+            "chunk_" + hashlib.sha1(
+                f"{c['drug']}|{c['section']}|{c['text']}".encode("utf-8")
+            ).hexdigest()[:12]
+        )
+        document_id = c.get("document_id") or (
+            "doc_" + hashlib.sha1(str(c["drug"]).strip().encode("utf-8")).hexdigest()[:12]
+        )
+        metadata = {
             "drug": c["drug"],
             "section": c["section"],
             "source": f"{c['drug']}说明书-{c['section']}",
             "text": c["text"],
-        }))
+            "chunk_id": chunk_id,
+            "evidence_id": f"ev_{chunk_id}",
+            "document_id": document_id,
+            "document_name": c.get("document_name") or f"{c['drug']}.txt",
+            "document_format": c.get("document_format") or "txt",
+            "section_title": c["section"],
+        }
+        if c.get("document_version"):
+            metadata["document_version"] = str(c["document_version"])
+        if c.get("source_hash"):
+            metadata["source_hash"] = str(c["source_hash"])
+        if c.get("chunk_index") is not None:
+            metadata["chunk_index"] = int(c["chunk_index"])
+        # Chroma 元数据不支持 None：仅当位置真实存在时写入页码/偏移/行号。
+        for key in ("page_number", "start_offset", "end_offset",
+                    "line_start", "line_end"):
+            value = c.get(key)
+            if value is not None:
+                metadata[key] = int(value)
+        if "location_available" in c:
+            metadata["location_available"] = bool(c["location_available"])
+        docs.append(Document(page_content=page_content, metadata=metadata))
     return docs
 
 

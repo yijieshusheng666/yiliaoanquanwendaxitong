@@ -1,8 +1,12 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
 /* ============================================================
-   医疗安全问答系统 · 设计系统（按参考图复刻）
+   医疗安全问答系统 · 设计系统
    底色 #F7F7F3 / 白卡 / 墨黑操作色 / 紫色单一强调
    13px 正文、12px 辅助、11px 元信息；圆角 4 / 6 / 8 / 12
-   不使用渐变、玻璃、3D；层级仅靠发丝线与字重
+   玻璃质感只用于承载层，内容层级仍靠发丝线与字重
    ============================================================ */
 
 :root {
@@ -12,6 +16,15 @@
   --surface: #ffffff;
   --surface-2: #f4f4ef;
   --surface-3: #f1f1ec;
+  --surface-glass: rgba(255, 255, 255, 0.72);
+  --surface-glass-strong: rgba(255, 255, 255, 0.88);
+  --line-glass: rgba(26, 26, 26, 0.08);
+  --shadow-soft: 0 1px 2px rgba(26, 26, 26, 0.04),
+    0 18px 48px -28px rgba(26, 26, 26, 0.22);
+  --shadow-card: 0 1px 2px rgba(26, 26, 26, 0.03),
+    0 10px 30px -24px rgba(26, 26, 26, 0.18);
+  --mesh-accent: rgba(91, 75, 232, 0.1);
+  --mesh-ok: rgba(46, 125, 83, 0.07);
 
   --ink: #1a1a1a;
   --ink-2: #5f5f5a;
@@ -93,7 +106,7 @@
     Consolas, monospace;
 
   /* ---------- 版心 ---------- */
-  --sidebar: 230px;
+  --sidebar: 240px;
   --measure-home: 1240px;
   --measure-thread: 812px;
 
@@ -158,7 +171,11 @@ body {
   font-size: var(--text-13);
   line-height: var(--leading-snug);
   color: var(--ink);
-  background: var(--canvas);
+  background-color: var(--canvas);
+  background-image:
+    radial-gradient(900px 620px at 88% -12%, var(--mesh-accent), transparent 62%),
+    radial-gradient(760px 520px at -8% 108%, var(--mesh-ok), transparent 66%);
+  background-attachment: fixed;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   padding-bottom: env(safe-area-inset-bottom);
@@ -391,6 +408,38 @@ img {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-12);
+}
+
+/* ------------------------------------------------
+   表层玻璃与氛围层（用于新的工作台/知识中心/侧栏）
+   ------------------------------------------------ */
+.glass-card {
+  background: var(--surface-glass);
+  border: 1px solid var(--line-glass);
+  border-radius: var(--radius-12);
+  box-shadow: var(--shadow-soft);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+}
+
+.glass-card-strong {
+  background: var(--surface-glass-strong);
+  border: 1px solid var(--line-glass);
+  border-radius: var(--radius-12);
+  box-shadow: var(--shadow-card);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
+  backdrop-filter: blur(22px) saturate(150%);
+}
+
+#app::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: 0.035;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  mix-blend-mode: multiply;
 }
 
 /* ============================================================

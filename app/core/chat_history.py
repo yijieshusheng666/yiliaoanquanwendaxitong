@@ -11,6 +11,7 @@ V1.0 数据完整性改造（P1-06 / P2-03）：
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -52,6 +53,7 @@ def _connect() -> sqlite3.Connection:
         "content TEXT NOT NULL,"
         "created_at REAL NOT NULL,"
         "message_id TEXT,"
+        "metadata_json TEXT,"
         "FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE)"
     )
     _ensure_message_id_column(conn)
@@ -71,10 +73,12 @@ def _connect() -> sqlite3.Connection:
 
 
 def _ensure_message_id_column(conn: sqlite3.Connection) -> None:
-    """V2 推理轨迹关联：旧库 messages 表缺少 message_id 列时补充（幂等）。"""
+    """V2 推理轨迹关联 + 证据引用历史：旧库 messages 表补列（幂等）。"""
     cols = [r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
     if "message_id" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN message_id TEXT")
+    if "metadata_json" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN metadata_json TEXT")
 
 
 def _ensure_messages_fk(conn: sqlite3.Connection) -> None:
@@ -94,11 +98,14 @@ def _ensure_messages_fk(conn: sqlite3.Connection) -> None:
             "content TEXT NOT NULL,"
             "created_at REAL NOT NULL,"
             "message_id TEXT,"
+            "metadata_json TEXT,"
             "FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE)"
         )
         conn.execute(
-            "INSERT INTO messages_new(id, conversation_id, role, content, created_at, message_id) "
-            "SELECT id, conversation_id, role, content, created_at, message_id FROM messages"
+            "INSERT INTO messages_new(id, conversation_id, role, content, created_at, "
+            "message_id, metadata_json) "
+            "SELECT id, conversation_id, role, content, created_at, message_id, "
+            "metadata_json FROM messages"
         )
         conn.execute("DROP TABLE messages")
         conn.execute("ALTER TABLE messages_new RENAME TO messages")
@@ -246,11 +253,13 @@ def get_conversation_owner(conversation_id: str) -> Optional[str]:
 
 def get_messages(conversation_id: str,
                  turns: Optional[int] = None,
-                 with_ids: bool = False) -> List[dict]:
+                 with_ids: bool = False,
+                 with_meta: bool = False) -> List[dict]:
     """返回某会话消息；turns 为 None 时返回全部（用于界面恢复），
     指定 turns 时仅返回最近 N 轮（用于 Agent 上下文）。
 
     with_ids=True 时附带 message_id（助手消息与推理轨迹关联用，旧消息为 None）。
+    with_meta=True 时附带 metadata（助手消息的来源/引用信息，供历史恢复证据面板）。
     """
     if not conversation_id:
         return []
@@ -259,37 +268,59 @@ def get_messages(conversation_id: str,
         try:
             if turns is not None:
                 rows = conn.execute(
-                    "SELECT role, content, message_id FROM ("
-                    "SELECT id, role, content, message_id FROM messages "
+                    "SELECT role, content, message_id, metadata_json FROM ("
+                    "SELECT id, role, content, message_id, metadata_json FROM messages "
                     "WHERE conversation_id=? ORDER BY id DESC LIMIT ?"
                     ") ORDER BY id ASC",
                     (conversation_id, turns * 2),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT role, content, message_id FROM messages "
+                    "SELECT role, content, message_id, metadata_json FROM messages "
                     "WHERE conversation_id=? ORDER BY id ASC",
                     (conversation_id,),
                 ).fetchall()
         finally:
             conn.close()
-    if with_ids:
-        return [{"role": r[0], "content": r[1], "message_id": r[2]} for r in rows]
-    return [{"role": role, "content": content} for role, content, _ in rows]
+    result: List[dict] = []
+    for row in rows:
+        item: dict = {"role": row[0], "content": row[1]}
+        if with_ids:
+            item["message_id"] = row[2]
+        if with_meta:
+            meta = None
+            if row[3]:
+                try:
+                    parsed = json.loads(row[3])
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except (TypeError, ValueError):
+                    meta = None
+            item["metadata"] = meta
+        result.append(item)
+    return result
 
 
 def append(conversation_id: str, role: str, content: str,
            message_id: Optional[str] = None,
-           owner: Optional[str] = None) -> bool:
+           owner: Optional[str] = None,
+           metadata: Optional[dict] = None) -> bool:
     """追加一条消息；首条用户消息自动设为会话标题。
 
     - 会话不存在、已删除或归属不匹配时不写入并返回 False；
     - message_id：助手消息 UUID（关联推理轨迹）；
-    - owner 可选：传入时校验会话归属，防止越权写入。
+    - owner 可选：传入时校验会话归属，防止越权写入；
+    - metadata：助手消息的结构化元数据（sources/citation/citations）。
     """
     if not conversation_id or not content:
         return False
     uid, aid = _split_owner(owner) if owner is not None else (None, None)
+    meta_json: Optional[str] = None
+    if metadata:
+        try:
+            meta_json = json.dumps(metadata, ensure_ascii=False)
+        except (TypeError, ValueError):
+            meta_json = None
     with _LOCK:
         conn = _connect()
         try:
@@ -305,9 +336,9 @@ def append(conversation_id: str, role: str, content: str,
                 conn.execute("ROLLBACK")
                 return False
             conn.execute(
-                "INSERT INTO messages(conversation_id, role, content, created_at, message_id) "
-                "VALUES (?,?,?,?,?)",
-                (conversation_id, role, content, time.time(), message_id),
+                "INSERT INTO messages(conversation_id, role, content, created_at, "
+                "message_id, metadata_json) VALUES (?,?,?,?,?,?)",
+                (conversation_id, role, content, time.time(), message_id, meta_json),
             )
             conn.execute(
                 "UPDATE conversations SET updated_at=? WHERE id=?",

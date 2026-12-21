@@ -35,6 +35,7 @@ from app.config import (AGENT_TIMEOUT, DISCLAIMER, EMERGENCY_RESPONSE,
                         HISTORY_TURNS, MIN_RELEVANCE, ONLINE_MODE,
                         STRICT_CITATION, TOP_K)
 from app.core.citation_guard import validate_citations
+from app.evidence.resolver import build_answer_citations
 from app.core.interaction_db import distinct_drugs, get_interaction_db, risk_text
 from app.core.logging_setup import get_logger
 from app.core.offline import offline_answer
@@ -46,7 +47,6 @@ from app.core.reasoning.schemas import (
     EVENT_ERROR,
     EVENT_EVIDENCE,
     EVENT_SAFETY,
-    EVENT_TOOL,
     EVENT_VERIFICATION,
     FAILED,
     RUNNING,
@@ -131,6 +131,7 @@ _RAG_TEMPLATE_BASE = """你是一名专业、谨慎的社区药师。请严格�
 4. 每个关键结论后必须标注引用编号，格式为英文方括号内单个数字，如 [1]；多条结论分别标注 [2] 等，编号对应【资料】条目序号。禁止使用 [n]、[1, 2, 3] 等其它格式。
 5. 涉及能否同服等相互作用问题时，结论需明确「能 / 不能 / 慎用」，并给出原因与安全建议。
 6. 回答分点、条理清晰，使用中文。
+7. 只能引用【资料】中实际存在的编号，禁止编造说明书页码、章节或原文；证据不足时必须明确说明。
 
 【资料】
 {context}
@@ -245,12 +246,33 @@ def _record_doc_evidence(recorder: ReasoningRecorder, docs) -> List[str]:
         section = meta.get("section", "")
         content = getattr(d, "page_content", "") or ""
         text = meta.get("text", content)
-        chunk_id = "chunk_" + hashlib.sha1(content.encode("utf-8")).hexdigest()[:12]
+        evidence = _doc_evidence(d)
+        chunk_id = str(evidence.get("chunk_id") or (
+            "chunk_" + hashlib.sha1(content.encode("utf-8")).hexdigest()[:12]))
+        # 定位信息只有在检索元数据真实提供时才写入；旧数据保持为空，不伪装成可定位。
+        location = {
+            "document_id": meta.get("document_id") or evidence.get("document_id"),
+            "document_version_id": meta.get("document_version_id"),
+            "page_number": meta.get("page_number") or evidence.get("page_number"),
+            "start_offset": meta.get("start_offset") or evidence.get("start_offset"),
+            "end_offset": meta.get("end_offset") or evidence.get("end_offset"),
+            "source_hash": meta.get("source_hash") or evidence.get("document_hash"),
+        }
+        for key in ("document_id", "page_number", "start_offset", "end_offset"):
+            if location.get(key) is not None:
+                evidence[key] = location[key]
         ids.append(recorder.record_evidence(
             evidence_type="drug_label",
-            source_id=meta.get("source") or f"{drug}·{section}",
+            source_id=evidence.get("source_id") or meta.get("source") or f"{drug}·{section}",
             chunk_id=chunk_id,
-            snapshot={"drug": drug, "section": section, "text": text},
+            page=location.get("page_number"),
+            snapshot={
+                "drug": drug,
+                "section": section,
+                "text": text,
+                "source_name": evidence.get("title") or evidence.get("source_id"),
+                **location,
+            },
         ))
     return ids
 
@@ -318,9 +340,12 @@ async def _rag_stream(question, history, kb, docs, recorder=None,
     # 否则新模型一限流用户就直接看到报错。
     from app.core.llm_provider import astream_with_fallback
     analysis_ev = recorder.emit(
-        "analysis", RUNNING, "正在依据检索到的药品资料组织回答。")
+        "analysis", RUNNING, "正在结合检索到的医学资料分析问题。",
+        title="医学信息分析")
     yield analysis_ev
-    answer_ev = recorder.emit("answer", RUNNING, "正在生成最终回答。")
+    answer_ev = recorder.emit(
+        "answer", RUNNING, "正在组织医学结论和安全建议。",
+        title="答案生成")
     yield answer_ev
     answer = ""
     async with _llm_semaphore():
@@ -330,10 +355,12 @@ async def _rag_stream(question, history, kb, docs, recorder=None,
                 yield {"type": "token", "content": tok}
     yield recorder.update(
         analysis_ev["id"], status=COMPLETED,
-        detail="已完成资料整理和回答内容组织。")
+        detail="已完成医学资料分析。")
     sources = _sources_from_docs(docs)
     # 引用校验：声明 [n] 的 body 必须能锚定到对应来源药名且不越界；失败追加警示。
     citation = validate_citations(answer, sources)
+    # 证据级引用：每条带 [n] 的论断绑定后端控制的 evidence_id，逐条标注是否已核验
+    citations = build_answer_citations(answer, sources, citation)
     yield recorder.emit(
         "verification",
         COMPLETED if citation["ok"] else WARNING,
@@ -354,9 +381,11 @@ async def _rag_stream(question, history, kb, docs, recorder=None,
         yield ev
     yield recorder.update(
         answer_ev["id"], status=COMPLETED, detail="回答生成完成。")
-    yield {"type": "sources", "sources": sources, "citation": citation}
+    yield {"type": "sources", "sources": sources, "citation": citation,
+           "citations": citations, "message_id": recorder.message_id}
     yield {"type": "done", "answer": answer, "sources": sources,
-           "citation": citation, "path": "rag", "mode": "online"}
+           "citation": citation, "citations": citations,
+           "path": "rag", "mode": "online"}
 
 
 # ---------------------------------------------------------------
@@ -396,6 +425,7 @@ def _doc_evidence(doc) -> dict:
     return build_evidence_item(
         drug=meta.get("drug", ""), section=meta.get("section", ""),
         text=meta.get("text", getattr(doc, "page_content", "")),
+        chunk_id=meta.get("chunk_id") or None,
         version=_index_version_name(),
     )
 
@@ -578,10 +608,8 @@ class _AgentToolCallback(BaseCallbackHandler):
         try:
             name = (serialized or {}).get("name") or kwargs.get("name") or "tool"
             stage, title, running_detail, _ = _tool_meta(name)
-            event = self._recorder.emit(
-                stage, RUNNING, running_detail,
-                title=title, event_type=EVENT_TOOL, tool_name=name,
-            )
+            event = self._recorder.record_tool_start(
+                name, running_detail, title=title, stage=stage)
             self._active[str(run_id)] = (name, event["id"])
             self._push(event)
         except Exception:  # noqa: BLE001 - 记录失败不影响 Agent 执行
@@ -595,11 +623,8 @@ class _AgentToolCallback(BaseCallbackHandler):
             evidence_ids = _record_tool_evidence(
                 self._recorder, name, _tool_output_text(output))
             _, _, _, completed_detail = _tool_meta(name)
-            event = self._recorder.update(
-                event_id, status=COMPLETED, detail=completed_detail,
-                evidence_ids=evidence_ids,
-                payload={"evidence_count": len(evidence_ids)},
-            )
+            event = self._recorder.record_tool_complete(
+                event_id, name, completed_detail, evidence_ids=evidence_ids)
             self._push(event)
         except Exception:  # noqa: BLE001
             logger.warning("记录工具结束事件失败", exc_info=True)
@@ -609,9 +634,8 @@ class _AgentToolCallback(BaseCallbackHandler):
             name, event_id = self._active.pop(str(run_id), ("", ""))
             if not event_id:
                 return
-            event = self._recorder.update(
-                event_id, status=FAILED,
-                detail=f"工具执行失败：{error}",
+            event = self._recorder.record_tool_complete(
+                event_id, name, f"工具执行失败：{error}", failed=True,
                 payload={"error": str(error), "error_type": type(error).__name__},
             )
             self._push(event)
@@ -658,7 +682,8 @@ async def _agent_stream(question, history, kb, docs, recorder=None,
     prompt = PromptTemplate.from_template(REACT_TEMPLATE)
 
     analysis_ev = recorder.emit(
-        "analysis", RUNNING, "正在分析问题并调用相关医疗知识工具。")
+        "analysis", RUNNING, "正在结合药物信息和医学资料进行分析。",
+        title="医学信息分析")
     yield analysis_ev
 
     loop = asyncio.get_running_loop()
@@ -722,7 +747,9 @@ async def _agent_stream(question, history, kb, docs, recorder=None,
         answer = f"抱歉，Agent 执行出错：{last_exc}"
         yield recorder.emit(
             "answer", FAILED, "已返回错误提示。", event_type=EVENT_ERROR)
-        yield {"type": "done", "answer": answer, "sources": [],
+        yield {"type": "sources", "sources": [], "citations": [],
+               "message_id": recorder.message_id}
+        yield {"type": "done", "answer": answer, "sources": [], "citations": [],
                "path": "agent", "mode": "online"}
         return
 
@@ -744,6 +771,7 @@ async def _agent_stream(question, history, kb, docs, recorder=None,
         payload={"tool_calls": len(intermediate_steps)},
     )
     citation = validate_citations(answer, sources)
+    citations = build_answer_citations(answer, sources, citation)
     yield recorder.emit(
         "verification",
         COMPLETED if citation["ok"] else WARNING,
@@ -761,9 +789,11 @@ async def _agent_stream(question, history, kb, docs, recorder=None,
     async for ev in _yield_tokens(answer):
         yield ev
     yield recorder.update(answer_ev["id"], status=COMPLETED, detail="回答生成完成。")
-    yield {"type": "sources", "sources": sources, "citation": citation}
+    yield {"type": "sources", "sources": sources, "citation": citation,
+           "citations": citations, "message_id": recorder.message_id}
     yield {"type": "done", "answer": answer, "sources": sources,
-           "citation": citation, "path": "agent", "mode": "online"}
+           "citation": citation, "citations": citations,
+           "path": "agent", "mode": "online"}
 
 
 # ---------------------------------------------------------------
@@ -796,8 +826,12 @@ async def _offline_stream(question, docs, hits, is_interaction, recorder=None,
     async for ev in _yield_tokens(answer):
         yield ev
     yield recorder.update(answer_ev["id"], status=COMPLETED, detail="回答生成完成。")
-    yield {"type": "sources", "sources": sources}
+    citation = validate_citations(answer, sources)
+    citations = build_answer_citations(answer, sources, citation)
+    yield {"type": "sources", "sources": sources, "citation": citation,
+           "citations": citations, "message_id": recorder.message_id}
     yield {"type": "done", "answer": answer, "sources": sources,
+           "citation": citation, "citations": citations,
            "path": "agent" if is_interaction else "rag", "mode": "offline"}
 
 
@@ -809,7 +843,8 @@ async def answer_stream(question: str,
                         *, online: Optional[bool] = None,
                         conversation_id: str = "",
                         attachment_context: str = "",
-                        model_id: str = "") -> AsyncGenerator[dict, None]:
+                        model_id: str = "",
+                        mode: str = "quick") -> AsyncGenerator[dict, None]:
     """统一流式入口（对外）。
 
     online=None 时按配置（ONLINE_MODE）自动选择；True/False 强制在线/离线路径，
@@ -838,7 +873,7 @@ async def answer_stream(question: str,
                 _answer_stream_inner(question, history, online=online,
                                      recorder=recorder,
                                      attachment_context=attachment_context,
-                                     model_id=model_id)):
+                                     model_id=model_id, mode=mode)):
             etype = ev.get("type")
             if etype == "done":
                 failed = ev.get("path") == "error" or recorder.has_failed
@@ -848,6 +883,9 @@ async def answer_stream(question: str,
                     "trace_id": recorder.trace_id,
                     "message_id": recorder.message_id,
                     "reasoning_persisted": recorder.persisted,
+                    "reasoning_duration_ms": recorder.duration_ms,
+                    "reasoning_status": "failed" if failed else "completed",
+                    "execution_mode": mode,
                 }
             elif etype == "safety_block":
                 # F7 输出后置校验触发也是安全检查结果，一并写入推理轨迹
@@ -888,7 +926,8 @@ async def _answer_stream_inner(question: str,
                                *, online: Optional[bool] = None,
                                recorder: ReasoningRecorder,
                                attachment_context: str = "",
-                               model_id: str = "") -> AsyncGenerator[dict, None]:
+                               model_id: str = "",
+                               mode: str = "quick") -> AsyncGenerator[dict, None]:
     """实际生成逻辑（未加出口校验，供内部复用）。"""
     use_online = ONLINE_MODE if online is None else online
     t0 = time.time()
@@ -959,8 +998,10 @@ async def _answer_stream_inner(question: str,
         async for ev in _yield_tokens(answer):
             yield ev
         yield recorder.emit("answer", COMPLETED, "已返回补充药名的引导提示。")
-        yield {"type": "sources", "sources": [], "citation": {"ok": True, "cited": []}}
-        yield {"type": "done", "answer": answer, "sources": [],
+        yield {"type": "sources", "sources": [], "citations": [],
+               "citation": {"ok": True, "cited": []},
+               "message_id": recorder.message_id}
+        yield {"type": "done", "answer": answer, "sources": [], "citations": [],
                "path": "guardrail", "mode": "guardrail",
                "needs_drug_name": True,
                "citation": {"ok": True, "cited": []}}
@@ -969,7 +1010,9 @@ async def _answer_stream_inner(question: str,
     try:
         # P2-06：同步检索/嵌入计算卸载到线程池，避免阻塞事件循环
         kb = await asyncio.to_thread(get_knowledge_base)
-        docs = await asyncio.to_thread(kb.search, question, TOP_K)
+        # 快速模式只降低一般问题的检索深度；急症、DDI、证据与引用校验不受影响。
+        retrieval_k = min(3, TOP_K) if mode == "quick" else TOP_K
+        docs = await asyncio.to_thread(kb.search, question, retrieval_k)
         hits = []
         if is_interaction:
             # drugs 已按成分去重且含类别泛称展开结果，直接两两匹配即可
@@ -1037,8 +1080,10 @@ async def _answer_stream_inner(question: str,
             payload={"verification_skipped": True, "insufficient_evidence": True},
         )
         yield recorder.emit("answer", COMPLETED, "已返回资料不足提示。")
-        yield {"type": "sources", "sources": [], "citation": {"ok": True, "cited": []}}
-        yield {"type": "done", "answer": answer, "sources": [],
+        yield {"type": "sources", "sources": [], "citations": [],
+               "citation": {"ok": True, "cited": []},
+               "message_id": recorder.message_id}
+        yield {"type": "done", "answer": answer, "sources": [], "citations": [],
                "path": "rag", "mode": "online", "no_match": True,
                "citation": {"ok": True, "cited": []}}
         return
@@ -1140,6 +1185,7 @@ def _sources_from_docs(docs) -> List[dict]:
             drug=meta.get("drug", ""),
             section=meta.get("section", ""),
             text=meta.get("text", getattr(d, "page_content", "")),
+            chunk_id=meta.get("chunk_id") or None,
             version=version,
         ))
     return sources

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -21,6 +22,7 @@ from app.core.reasoning.repository import ReasoningRepository
 from app.core.reasoning.schemas import (
     COMPLETED,
     EVENT_STAGE,
+    EVENT_TOOL,
     FAILED,
     PROTOCOL_VERSION,
     RUNNING,
@@ -54,6 +56,9 @@ class ReasoningRecorder:
         self.sequence = 0
         self.closed = False
         self.has_failed = False
+        # 单调时钟计时：避免系统时间调整造成耗时错误
+        self.started_monotonic = time.monotonic()
+        self.duration_ms: Optional[int] = None
         # 没有会话归属（评测脚本/直接调用）时不落库，只输出实时事件
         self.persistence_enabled = bool(self.conversation_id)
         self.persistence_ok = True
@@ -187,6 +192,50 @@ class ReasoningRecorder:
                        event_id, event["evidence_ids"])
         return self._to_wire(event)
 
+    # ---------- 工具调用 ----------
+    def record_tool_start(
+        self,
+        tool_name: str,
+        detail: str = "",
+        *,
+        title: Optional[str] = None,
+        stage: str = "tool",
+    ) -> Dict[str, Any]:
+        """记录工具开始（同一次调用复用同一事件，结束时原地更新）。"""
+        return self.emit(
+            stage=stage,
+            status=RUNNING,
+            detail=detail or f"正在执行工具：{tool_name}",
+            title=title or "医学工具调用",
+            event_type=EVENT_TOOL,
+            tool_name=tool_name,
+        )
+
+    def record_tool_complete(
+        self,
+        event_id: str,
+        tool_name: str,
+        detail: str = "",
+        evidence_ids=None,
+        failed: bool = False,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """更新工具调用状态（running → completed / failed），不新开时间线位置。"""
+        ids = list(evidence_ids or [])
+        data: Dict[str, Any] = {
+            "tool_status": "failed" if failed else "completed",
+            "evidence_count": len(ids),
+        }
+        if payload:
+            data.update(payload)
+        return self.update(
+            event_id,
+            status=FAILED if failed else COMPLETED,
+            detail=detail,
+            evidence_ids=ids,
+            payload=data,
+        )
+
     # ---------- 证据 ----------
     def record_evidence(
         self,
@@ -244,8 +293,10 @@ class ReasoningRecorder:
             return self.persisted
         if status == FAILED:
             self.fail_running()
+        self.duration_ms = round(
+            (time.monotonic() - self.started_monotonic) * 1000)
         self._safe("finish_trace", self.repository.finish_trace,
-                   self.trace_id, status, utcnow_iso())
+                   self.trace_id, status, utcnow_iso(), self.duration_ms)
         self.closed = True
         return self.persisted
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, type TableInstance } from 'element-plus'
 import AppIcon from '@/components/AppIcon.vue'
 import BrandMark from '@/components/BrandMark.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -84,9 +84,18 @@ const rebuilding = ref(false)
 const reviews = ref<ReviewItem[]>([])
 const reviewSummary = ref<Record<string, number>>({})
 const reviewFilter = ref('pending')
+const reviewQuery = ref('')
+const reviewSelection = ref<ReviewItem[]>([])
+const reviewTableRef = ref<TableInstance>()
 const reviewLoading = ref(false)
 const reviewDialog = ref(false)
 const reviewForm = reactive({ id: 0, status: 'resolved', note: '', drug: '', content: '', question: '', answer: '' })
+
+const docQuery = ref('')
+const docSort = ref<'updated' | 'name'>('updated')
+const modelQuery = ref('')
+const modelSort = ref<'created' | 'name'>('created')
+const indexQuery = ref('')
 
 const customModels = ref<CustomModel[]>([])
 const modelDialog = ref(false)
@@ -630,11 +639,63 @@ async function submitReview() {
   })
   ElMessage.success(res.reflowed ? '已处理，纠错知识已回流（记得重建索引）' : '已处理')
   reviewDialog.value = false
+  clearReviewSelection()
   await refreshReviews()
 }
 
 function fmtTime(t: number) {
   return new Date(t * 1000).toLocaleString()
+}
+
+function matchesQuery(query: string, fields: unknown[]) {
+  const keyword = query.trim().toLowerCase()
+  return !keyword || fields.some((field) => String(field ?? '').toLowerCase().includes(keyword))
+}
+
+const filteredDocs = computed(() => {
+  const list = docs.value.filter((row) => matchesQuery(docQuery.value, [row.name]))
+  return [...list].sort((a, b) =>
+    docSort.value === 'name'
+      ? a.name.localeCompare(b.name, 'zh-CN')
+      : (b.updated_at || 0) - (a.updated_at || 0),
+  )
+})
+
+const filteredModels = computed(() => {
+  const list = customModels.value.filter((row) =>
+    matchesQuery(modelQuery.value, [row.model, row.base_url, row.protocol, row.provider]),
+  )
+  return [...list].sort((a, b) =>
+    modelSort.value === 'name'
+      ? a.model.localeCompare(b.model, 'zh-CN')
+      : (b.created_at || 0) - (a.created_at || 0),
+  )
+})
+
+const filteredIndexVersions = computed(() =>
+  idxVersions.value.filter((row) =>
+    matchesQuery(indexQuery.value, [row.name, row.path, row.status, row.built_at]),
+  ),
+)
+
+const filteredReviews = computed(() =>
+  reviews.value.filter((row) =>
+    matchesQuery(reviewQuery.value, [row.id, row.question, row.answer, row.note, row.reviewed_by]),
+  ),
+)
+
+function onReviewSelectionChange(rows: ReviewItem[]) {
+  reviewSelection.value = rows
+}
+
+function clearReviewSelection() {
+  reviewSelection.value = []
+  reviewTableRef.value?.clearSelection()
+}
+
+function goReview() {
+  activeTab.value = 'review'
+  setReviewFilter('pending')
 }
 
 const sections = [
@@ -649,6 +710,10 @@ const currentSection = computed(() => sections.find((s) => s.key === activeTab.v
 const contentRef = ref<HTMLElement>()
 watch(activeTab, () => {
   contentRef.value?.scrollTo({ top: 0 })
+})
+
+watch([reviewFilter, reviewQuery], () => {
+  clearReviewSelection()
 })
 
 const steps = [
@@ -724,6 +789,10 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
                 {{ idxReady ? '就绪' : '待重建' }}
               </span>
             </div>
+            <button class="stat stat-link" type="button" @click="goReview">
+              <span class="stat-label">待审核反馈</span>
+              <span class="stat-value">{{ reviewSummary.pending ?? 0 }} <em>条</em></span>
+            </button>
           </section>
 
           <!-- 统一录入入口：具体表单收进原有弹窗 -->
@@ -747,12 +816,31 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
               <button class="link-btn" @click="openBatchFiles">批量导入</button>
             </header>
 
-            <div v-if="docs.length" class="doc-list">
-              <button
-                v-for="row in docs"
+            <div class="list-tools">
+              <input
+                v-model="docQuery"
+                class="field list-search"
+                type="search"
+                placeholder="搜索说明书名称"
+                aria-label="搜索说明书名称"
+              />
+              <select v-model="docSort" class="field list-sort" aria-label="说明书排序">
+                <option value="updated">最近更新</option>
+                <option value="name">按名称</option>
+              </select>
+              <button v-if="docQuery" class="link-btn" @click="docQuery = ''">清除</button>
+            </div>
+
+            <div v-if="filteredDocs.length" class="doc-list">
+              <div
+                v-for="row in filteredDocs"
                 :key="row.name"
                 class="doc-row"
+                role="button"
+                tabindex="0"
                 @click="openPreview(row)"
+                @keydown.enter.prevent="openPreview(row)"
+                @keydown.space.prevent="openPreview(row)"
               >
                 <span class="doc-icon"><AppIcon name="document" :size="16" /></span>
                 <span class="doc-main">
@@ -760,17 +848,19 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
                   <span class="doc-meta">{{ row.chunks }} 个分块 · 已入库</span>
                 </span>
                 <span class="chip chip--ok"><span class="dot"></span>已入库</span>
-                <span
+                <button
+                  type="button"
                   class="doc-del"
-                  role="button"
-                  tabindex="0"
                   aria-label="删除文档"
                   @click.stop="removeDoc(row)"
-                  @keydown.enter.stop="removeDoc(row)"
                 >
                   <AppIcon name="delete" :size="16" />
-                </span>
-              </button>
+                </button>
+              </div>
+            </div>
+            <div v-else-if="docs.length" class="list-empty">
+              <span>没有匹配的说明书</span>
+              <button class="link-btn" @click="docQuery = ''">清除搜索</button>
             </div>
             <p v-else class="library-empty">暂无文档，先整理或新增一份说明书。</p>
           </section>
@@ -786,8 +876,23 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
               <button class="btn-black" @click="openAddModel">添加模型</button>
             </header>
 
-            <div v-if="customModels.length" class="model-list">
-              <div v-for="row in customModels" :key="row.id" class="model-row">
+            <div class="list-tools">
+              <input
+                v-model="modelQuery"
+                class="field list-search"
+                type="search"
+                placeholder="搜索模型名称或地址"
+                aria-label="搜索模型"
+              />
+              <select v-model="modelSort" class="field list-sort" aria-label="模型排序">
+                <option value="created">最近添加</option>
+                <option value="name">按名称</option>
+              </select>
+              <button v-if="modelQuery" class="link-btn" @click="modelQuery = ''">清除</button>
+            </div>
+
+            <div v-if="filteredModels.length" class="model-list">
+              <div v-for="row in filteredModels" :key="row.id" class="model-row">
                 <span class="model-icon"><AppIcon name="zap" :size="16" /></span>
                 <div class="model-main">
                   <span class="model-name">
@@ -820,6 +925,10 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
                   </button>
                 </div>
               </div>
+            </div>
+            <div v-else-if="customModels.length" class="list-empty">
+              <span>没有匹配的模型</span>
+              <button class="link-btn" @click="modelQuery = ''">清除搜索</button>
             </div>
             <p v-else class="model-empty">暂未接入自定义模型</p>
 
@@ -867,7 +976,22 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
               </div>
               <span class="panel-note">{{ idxVersions.length }} 个版本</span>
             </header>
-            <el-table v-loading="loadingIdx" :data="idxVersions" class="table">
+            <div class="list-tools">
+              <input
+                v-model="indexQuery"
+                class="field list-search"
+                type="search"
+                placeholder="搜索版本或路径"
+                aria-label="搜索索引版本"
+              />
+              <button v-if="indexQuery" class="link-btn" @click="indexQuery = ''">清除</button>
+            </div>
+            <el-table
+              v-loading="loadingIdx"
+              :data="filteredIndexVersions"
+              class="table"
+              empty-text="没有匹配的版本，试试清除搜索"
+            >
               <el-table-column prop="name" label="版本" width="130" />
               <el-table-column label="分块数" width="100" align="center">
                 <template #default="{ row }">{{ row.stats?.chunk_count ?? '-' }}</template>
@@ -913,7 +1037,26 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
               </div>
               <span class="panel-note">{{ reviews.length }} 条</span>
             </header>
-            <el-table v-loading="reviewLoading" :data="reviews" class="table">
+            <div class="list-tools">
+              <input
+                v-model="reviewQuery"
+                class="field list-search"
+                type="search"
+                placeholder="搜索问题或回答"
+                aria-label="搜索反馈记录"
+              />
+              <button v-if="reviewQuery" class="link-btn" @click="reviewQuery = ''">清除</button>
+            </div>
+            <el-table
+              ref="reviewTableRef"
+              v-loading="reviewLoading"
+              :data="filteredReviews"
+              row-key="id"
+              class="table"
+              :empty-text="reviewQuery ? '没有匹配的反馈，试试清除搜索' : '暂无反馈记录'"
+              @selection-change="onReviewSelectionChange"
+            >
+              <el-table-column type="selection" width="44" />
               <el-table-column prop="id" label="ID" width="70" align="center" />
               <el-table-column label="问题" min-width="220" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.question }}</template>
@@ -946,6 +1089,10 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
                 </template>
               </el-table-column>
             </el-table>
+            <div v-if="reviewSelection.length" class="selection-bar">
+              <span>已选 {{ reviewSelection.length }} 条</span>
+              <button type="button" class="link-btn" @click="clearReviewSelection">清除选择</button>
+            </div>
           </section>
         </template>
       </main>
@@ -1467,7 +1614,7 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
 /* 统计条 */
 .stats {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   margin-top: var(--space-6);
   background: var(--surface);
   border: 1px solid var(--line);
@@ -1506,6 +1653,24 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
   font-size: var(--text-13);
   font-weight: 500;
   color: var(--ink-2);
+}
+
+.stat-link {
+  appearance: none;
+  border: 0;
+  border-left: 1px solid var(--line);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--duration-2) var(--ease-out);
+}
+
+.stat-link:hover {
+  background: var(--canvas-2);
+}
+
+.stat-link .stat-value {
+  color: var(--accent);
 }
 
 .stat-status.ok {
@@ -1772,6 +1937,51 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
   font-size: var(--text-12);
   color: var(--ink-3);
   white-space: nowrap;
+}
+
+.list-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+  flex-wrap: wrap;
+}
+
+.list-search {
+  flex: 1;
+  min-width: 180px;
+  height: 36px;
+  font-size: var(--text-12);
+}
+
+.list-sort {
+  width: 120px;
+  height: 36px;
+  font-size: var(--text-12);
+}
+
+.list-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-6) 0;
+  font-size: var(--text-13);
+  color: var(--ink-3);
+}
+
+.selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-6);
+  background: var(--accent-soft);
+  font-size: var(--text-12);
+  color: var(--ink-2);
 }
 
 .form-block {
@@ -2182,8 +2392,12 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
   justify-content: center;
   width: var(--size-32);
   height: var(--size-32);
+  padding: 0;
+  border: 0;
+  background: transparent;
   border-radius: var(--radius-6);
   color: var(--ink-4);
+  cursor: pointer;
 }
 
 .doc-del:hover {
@@ -2425,10 +2639,18 @@ const canSave = computed(() => !!(docName.value.trim() && docContent.value.trim(
     font-size: 24px;
   }
   .stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     margin-top: var(--space-4);
   }
   .stat {
     padding: var(--space-3) var(--space-3);
+  }
+  .stat:nth-child(3) {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  .stat:nth-child(4) {
+    border-top: 1px solid var(--line);
   }
   .stat-value {
     font-size: var(--text-16);

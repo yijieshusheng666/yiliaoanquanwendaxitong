@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import BrandMark from '@/components/BrandMark.vue'
@@ -13,37 +13,57 @@ const mode = ref<'login' | 'change'>('login')
 const loading = ref(false)
 const form = reactive({ username: '', password: '' })
 const pwForm = reactive({ oldPassword: '', newPassword: '', confirm: '' })
+const errors = reactive({
+  username: '',
+  password: '',
+  oldPassword: '',
+  newPassword: '',
+  confirm: '',
+})
+
+const passwordRules = computed(() => [
+  { label: '已填写原口令', ok: !!pwForm.oldPassword.trim() },
+  { label: '新口令不少于 6 位', ok: pwForm.newPassword.length >= 6 },
+  {
+    label: '两次输入的新口令一致',
+    ok: !!pwForm.newPassword && pwForm.newPassword === pwForm.confirm,
+  },
+])
+
+type ErrorField = keyof typeof errors
+
+function clearError(field: ErrorField) {
+  errors[field] = ''
+}
 
 async function submit() {
-  if (!form.username || !form.password) {
-    ElMessage.warning('请填写用户名和密码')
-    return
-  }
+  errors.username = ''
+  errors.password = ''
+  if (!form.username.trim()) errors.username = '请输入管理员账号'
+  if (!form.password) errors.password = '请输入口令'
+  if (errors.username || errors.password) return
   loading.value = true
   try {
     await auth.login(form.username, form.password)
     ElMessage.success('登录成功')
     router.push('/admin')
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '登录失败')
+    errors.password = e instanceof Error ? e.message : '登录失败'
   } finally {
     loading.value = false
   }
 }
 
 async function changePassword() {
-  if (!pwForm.oldPassword || !pwForm.newPassword) {
-    ElMessage.warning('请填写原口令与新口令')
-    return
-  }
-  if (pwForm.newPassword.length < 6) {
-    ElMessage.warning('新口令不得少于 6 位')
-    return
-  }
-  if (pwForm.newPassword !== pwForm.confirm) {
-    ElMessage.warning('两次输入的新口令不一致')
-    return
-  }
+  errors.oldPassword = ''
+  errors.newPassword = ''
+  errors.confirm = ''
+  if (!pwForm.oldPassword.trim()) errors.oldPassword = '请输入当前口令'
+  if (!pwForm.newPassword) errors.newPassword = '请输入新口令'
+  else if (pwForm.newPassword.length < 6) errors.newPassword = '新口令不得少于 6 位'
+  if (!pwForm.confirm) errors.confirm = '请再次输入新口令'
+  else if (pwForm.newPassword !== pwForm.confirm) errors.confirm = '两次输入的新口令不一致'
+  if (errors.oldPassword || errors.newPassword || errors.confirm) return
   loading.value = true
   try {
     const res = await authApi.changePassword(pwForm.oldPassword, pwForm.newPassword)
@@ -52,7 +72,7 @@ async function changePassword() {
     mode.value = 'login'
     pwForm.oldPassword = pwForm.newPassword = pwForm.confirm = ''
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '修改失败')
+    errors.oldPassword = e instanceof Error ? e.message : '修改失败'
   } finally {
     loading.value = false
   }
@@ -96,16 +116,22 @@ async function changePassword() {
         </div>
 
         <el-form v-if="mode === 'login'" label-position="top" class="fields" @submit.prevent="submit">
-          <el-form-item label="管理员账号">
-            <el-input v-model="form.username" placeholder="请输入管理员账号" autocomplete="username" />
+          <el-form-item label="管理员账号" :error="errors.username">
+            <el-input
+              v-model="form.username"
+              placeholder="请输入管理员账号"
+              autocomplete="username"
+              @input="clearError('username')"
+            />
           </el-form-item>
-          <el-form-item label="口令">
+          <el-form-item label="口令" :error="errors.password">
             <el-input
               v-model="form.password"
               type="password"
               show-password
               placeholder="请输入口令"
               autocomplete="current-password"
+              @input="clearError('password')"
               @keyup.enter="submit"
             />
           </el-form-item>
@@ -115,19 +141,45 @@ async function changePassword() {
         </el-form>
 
         <el-form v-else label-position="top" class="fields" @submit.prevent="changePassword">
-          <el-form-item label="原口令">
-            <el-input v-model="pwForm.oldPassword" type="password" show-password placeholder="请输入当前口令" autocomplete="current-password" />
+          <el-form-item label="原口令" :error="errors.oldPassword">
+            <el-input
+              v-model="pwForm.oldPassword"
+              type="password"
+              show-password
+              placeholder="请输入当前口令"
+              autocomplete="current-password"
+              @input="clearError('oldPassword')"
+            />
           </el-form-item>
-          <el-form-item label="新口令（至少 6 位）">
-            <el-input v-model="pwForm.newPassword" type="password" show-password placeholder="请输入新口令" autocomplete="new-password" />
+          <el-form-item label="新口令（至少 6 位）" :error="errors.newPassword">
+            <el-input
+              v-model="pwForm.newPassword"
+              type="password"
+              show-password
+              placeholder="请输入新口令"
+              autocomplete="new-password"
+              @input="clearError('newPassword')"
+            />
           </el-form-item>
-          <el-form-item label="确认新口令">
+          <div class="pw-checklist" aria-label="口令规则">
+            <p
+              v-for="rule in passwordRules"
+              :key="rule.label"
+              class="pw-rule"
+              :class="{ 'is-ok': rule.ok }"
+            >
+              <span aria-hidden="true">{{ rule.ok ? '✓' : '×' }}</span>
+              <span>{{ rule.label }}</span>
+            </p>
+          </div>
+          <el-form-item label="确认新口令" :error="errors.confirm">
             <el-input
               v-model="pwForm.confirm"
               type="password"
               show-password
               placeholder="再次输入新口令"
               autocomplete="new-password"
+              @input="clearError('confirm')"
               @keyup.enter="changePassword"
             />
           </el-form-item>
@@ -248,6 +300,31 @@ async function changePassword() {
 
 .fields :deep(.el-input__wrapper) {
   height: var(--size-40);
+}
+
+.pw-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: calc(-1 * var(--space-2)) 0 var(--space-4);
+}
+
+.pw-rule {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: var(--text-12);
+  line-height: 1.6;
+  color: var(--ink-3);
+}
+
+.pw-rule span:first-child {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
+.pw-rule.is-ok {
+  color: var(--ok);
 }
 
 .submit {

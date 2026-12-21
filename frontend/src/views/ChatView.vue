@@ -1,45 +1,69 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { storeToRefs } from 'pinia'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import AppIcon from '@/components/AppIcon.vue'
-import BrandMark from '@/components/BrandMark.vue'
 import ReasoningPanel from '@/components/reasoning/ReasoningPanel.vue'
-import { useAuthStore } from '@/stores/auth'
+import CitationText from '@/components/citation/CitationText.vue'
+import EvidencePanel from '@/components/citation/EvidencePanel.vue'
+import { useConversationStore } from '@/stores/conversations'
+import { addFavorite } from '@/api/product'
 import { streamChat } from '@/api/chat'
 import { getReasoningByMessage } from '@/api/reasoning'
 import { listChatModels } from '@/api/models'
 import type { ChatModelOption } from '@/api/models'
 import { renderDualForm } from '@/utils/dualForm'
 import {
-  listConversations,
   createConversation,
-  deleteConversation,
   getHistory,
   sendFeedback,
 } from '@/api/conversation'
 import type {
   ChatAttachment,
   ChatMessage,
-  Conversation,
   EventPayload,
   MessageAttachment,
   ReasoningEvent,
   ReasoningEvidenceItem,
 } from '@/types'
 
-const router = useRouter()
-const auth = useAuthStore()
+const route = useRoute()
+const convStore = useConversationStore()
+const { activeId } = storeToRefs(convStore)
 
-const conversations = ref<Conversation[]>([])
-const activeId = ref('')
 const messages = ref<ChatMessage[]>([])
 const input = ref('')
 const sending = ref(false)
 const scrollRef = ref<HTMLElement>()
+const expandedNotes = reactive<Record<string, boolean>>({})
+const feedbackRatings = reactive<Record<string, number>>({})
 
-const drawerOpen = ref(false)
 const audience = ref<'pro' | 'lay'>('lay')
+
+/* ---------- 专业模式证据面板（全局复用，不嵌入每条消息） ---------- */
+const evidenceOpen = ref(false)
+const evidenceMessageId = ref('')
+const activeEvidenceNumber = ref<number | null>(null)
+const evidenceMessage = computed(
+  () => messages.value.find((m) => m.id === evidenceMessageId.value) || null,
+)
+const evidenceSources = computed(() => evidenceMessage.value?.sources || [])
+const evidenceCitations = computed(() => evidenceMessage.value?.citations || [])
+
+function openMessageCitation(msg: ChatMessage, number: number) {
+  if (audience.value !== 'pro' || msg.role !== 'assistant') return
+  if (!msg.sources?.length) return
+  evidenceMessageId.value = msg.id
+  activeEvidenceNumber.value = number
+  evidenceOpen.value = true
+}
+
+function closeEvidencePanel() {
+  evidenceOpen.value = false
+  evidenceMessageId.value = ''
+  activeEvidenceNumber.value = null
+}
 
 /* ---------- 模型选择：列出管理后台里自己添加的自定义模型（默认跟随系统） ---------- */
 const MODEL_STORAGE_KEY = 'medsafe_selected_model'
@@ -183,48 +207,93 @@ function parseStoredAttachments(raw: string): {
   }
 }
 
-onMounted(async () => {
-  auth.restore()
-  await Promise.all([refreshConversations(), refreshChatModels()])
-})
+const loadingSession = ref(false)
 
 async function refreshConversations() {
+  await convStore.refresh()
+}
+
+async function loadConversation(sessionId: string) {
+  abortActiveRequests()
+  closeEvidencePanel()
+  const controller = new AbortController()
+  historyController = controller
+  const requestSeq = ++historyRequestSeq
+  activeId.value = sessionId
+  loadingSession.value = !!sessionId
+  messages.value = []
+  if (!sessionId) return
   try {
-    const res = await listConversations()
-    conversations.value = res.conversations
+    const res = await getHistory(sessionId, 0, controller.signal)
+    if (controller.signal.aborted || requestSeq !== historyRequestSeq ||
+        activeId.value !== sessionId) {
+      return
+    }
+    const list: ChatMessage[] = []
+    let lastUserId: string | undefined
+    for (const h of res.history) {
+      const parsed = h.role === 'user'
+        ? parseStoredAttachments(h.content)
+        : { content: h.content, attachments: undefined }
+      // 助手消息用后端 message_id 作为 id，历史回放时按它读取推理轨迹；
+      // 用户消息 / 旧消息没有 message_id，退回本地随机 id。
+      const id = h.message_id || msgId()
+      if (h.role === 'user') lastUserId = id
+      const meta = h.role === 'assistant' ? h.metadata || undefined : undefined
+      list.push(reactive<ChatMessage>({
+        id,
+        role: h.role as 'user' | 'assistant',
+        content: parsed.content,
+        attachments: parsed.attachments,
+        messageId: h.message_id || undefined,
+        parentUserId: h.role === 'assistant' ? lastUserId : undefined,
+        // 历史消息恢复证据与引用关系（旧消息 metadata 为空 → 不展示证据入口）
+        sources: meta?.sources,
+        citation: meta?.citation,
+        citations: meta?.citations,
+        citationComplete: h.role === 'assistant' && !!meta?.citation,
+      }))
+    }
+    ensureFormsBatch(list)
+    messages.value = list
+    await restoreReasoningBatch(list)
+    if (controller.signal.aborted || requestSeq !== historyRequestSeq) return
   } catch {
-    conversations.value = []
+    if (controller.signal.aborted) return
+    messages.value = []
+    ElMessage.warning('历史会话加载失败，请稍后重试')
+  } finally {
+    if (requestSeq === historyRequestSeq) {
+      loadingSession.value = false
+      scrollToBottom()
+    }
   }
 }
 
-// 会话按时间分组（今天 / 更早）
-const groups = computed(() => {
-  const startOfToday = new Date().setHours(0, 0, 0, 0)
-  const today: Conversation[] = []
-  const earlier: Conversation[] = []
-  for (const c of conversations.value) {
-    if ((c.updated_at || 0) * 1000 >= startOfToday) today.push(c)
-    else earlier.push(c)
-  }
-  return [
-    { label: '今天', items: today },
-    { label: '更早', items: earlier },
-  ].filter((g) => g.items.length > 0)
+onMounted(async () => {
+  await Promise.all([convStore.fetch(), refreshChatModels()])
+  await loadConversation(String(route.query.session_id || ''))
 })
 
-function timeLabel(c: Conversation) {
-  const d = new Date((c.updated_at || 0) * 1000)
-  if (Number.isNaN(d.getTime())) return ''
-  const startOfToday = new Date().setHours(0, 0, 0, 0)
-  if (d.getTime() >= startOfToday) {
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-  }
-  return `${d.getMonth() + 1} 月 ${d.getDate()} 日`
+watch(
+  () => route.query.session_id,
+  (sessionId) => {
+    void loadConversation(String(sessionId || ''))
+  },
+)
+
+function noteKey(id: string, index: number) {
+  return `${id}:${index}`
 }
 
-const identityName = computed(() => (auth.isAdmin ? auth.username || 'admin' : '访客'))
-const identityDesc = computed(() => (auth.isAdmin ? '管理员 · 后台权限' : '未登录 · 体验模式'))
-const identityLetter = computed(() => (identityName.value || 'A').slice(0, 1).toUpperCase())
+function isNoteOpen(id: string, index: number) {
+  return expandedNotes[noteKey(id, index)] === true
+}
+
+function toggleNote(id: string, index: number) {
+  const key = noteKey(id, index)
+  expandedNotes[key] = !expandedNotes[key]
+}
 
 // P2-04：会话切换/新建时取消旧请求，避免竞态导致旧会话消息覆盖新会话
 let historyController: AbortController | null = null
@@ -238,97 +307,6 @@ function abortActiveRequests() {
   historyRequestSeq += 1
   streamRequestSeq += 1
   sending.value = false
-}
-
-async function newSession() {
-  abortActiveRequests()
-  loadingSession.value = false
-  const blank = conversations.value.find((c) => c.msg_count === 0)
-  if (blank) {
-    activeId.value = blank.id
-    messages.value = []
-    return
-  }
-  try {
-    const res = await createConversation()
-    activeId.value = res.session_id
-    messages.value = []
-    await refreshConversations()
-  } catch {
-    ElMessage.warning('会话创建失败，请检查网络后重试')
-  }
-}
-
-async function newSessionAndClose() {
-  await newSession()
-  drawerOpen.value = false
-}
-
-const loadingSession = ref(false)
-
-async function switchSession(c: Conversation) {
-  abortActiveRequests()
-  const controller = new AbortController()
-  historyController = controller
-  const requestSeq = ++historyRequestSeq
-  activeId.value = c.id
-  drawerOpen.value = false
-  loadingSession.value = true
-  messages.value = []
-  try {
-    const res = await getHistory(c.id, 0, controller.signal)
-    if (controller.signal.aborted || requestSeq !== historyRequestSeq ||
-        activeId.value !== c.id) {
-      return
-    }
-    const list: ChatMessage[] = []
-    let lastUserId: string | undefined
-    for (const h of res.history) {
-      const parsed = h.role === 'user'
-        ? parseStoredAttachments(h.content)
-        : { content: h.content, attachments: undefined }
-      // 助手消息用后端 message_id 作为 id，历史回放时按它读取推理轨迹；
-      // 用户消息 / 旧消息没有 message_id，退回本地随机 id。
-      const id = h.message_id || msgId()
-      if (h.role === 'user') lastUserId = id
-      list.push(reactive<ChatMessage>({
-        id,
-        role: h.role as 'user' | 'assistant',
-        content: parsed.content,
-        attachments: parsed.attachments,
-        messageId: h.message_id || undefined,
-        parentUserId: h.role === 'assistant' ? lastUserId : undefined,
-      }))
-    }
-    ensureFormsBatch(list)
-    messages.value = list
-    await restoreReasoningBatch(list)
-    if (controller.signal.aborted || requestSeq !== historyRequestSeq) return
-  } catch (e) {
-    if (controller.signal.aborted) return
-    messages.value = []
-    ElMessage.warning('历史会话加载失败，请稍后重试')
-  } finally {
-    if (requestSeq === historyRequestSeq) {
-      loadingSession.value = false
-      scrollToBottom()
-    }
-  }
-}
-
-async function removeSession(c: Conversation) {
-  try {
-    await deleteConversation(c.id)
-    if (activeId.value === c.id) {
-      abortActiveRequests()
-      activeId.value = ''
-      messages.value = []
-      loadingSession.value = false
-    }
-    await refreshConversations()
-  } catch {
-    ElMessage.error('删除失败')
-  }
 }
 
 function scrollToBottom() {
@@ -411,6 +389,7 @@ async function send() {
         history,
         files,
         model_id: selectedModelId.value || undefined,
+        mode: audience.value === 'pro' ? 'professional' : 'quick',
         signal: controller.signal,
       },
       (ev: EventPayload) => handleEvent(ev, assistantMsg),
@@ -420,8 +399,20 @@ async function send() {
       assistantMsg.content = e instanceof Error ? e.message : '请求出错，请稍后重试'
       assistantMsg.error = true
       assistantMsg.pending = false
+      assistantMsg.citationComplete = false
+      if (assistantMsg.reasoning?.length) {
+        assistantMsg.reasoningStatus = 'failed'
+      }
     }
   } finally {
+    if (controller.signal.aborted) {
+      assistantMsg.pending = false
+      // 中断的对话不能标记为引用完整
+      assistantMsg.citationComplete = false
+      if (assistantMsg.reasoning?.length) {
+        assistantMsg.reasoningStatus = 'interrupted'
+      }
+    }
     // 仅当本次流仍是当前活动请求时才更新全局状态，避免取消后的旧请求覆盖新会话
     if (requestSeq === streamRequestSeq) {
       streamController = null
@@ -486,18 +477,28 @@ function handleEvent(ev: EventPayload, msg: ChatMessage) {
       msg.pending = false
       break
     case 'sources':
-      msg.sources = ev.sources
+      msg.sources = ev.sources || []
       msg.citation = ev.citation
+      msg.citations = ev.citations || []
       break
     case 'done':
       if (!msg.content && ev.answer) msg.content = ev.answer
       msg.sources = ev.sources || msg.sources
       msg.citation = ev.citation || msg.citation
+      msg.citations = ev.citations || msg.citations
+      // 只有收到 done 事件才视为引用核验流程完整结束
+      msg.citationComplete = !!(ev.citation || (ev.sources && ev.sources.length))
       msg.noMatch = !!ev.no_match
       if (typeof ev.trace_id === 'string') msg.traceId = ev.trace_id
       if (typeof ev.message_id === 'string') msg.messageId = ev.message_id
       if (typeof ev.reasoning_persisted === 'boolean') {
         msg.reasoningPersisted = ev.reasoning_persisted
+      }
+      if (typeof ev.reasoning_duration_ms === 'number') {
+        msg.reasoningDurationMs = ev.reasoning_duration_ms
+      }
+      if (ev.reasoning_status) {
+        msg.reasoningStatus = ev.reasoning_status
       }
       msg.pending = false
       void ensureForms(msg)
@@ -506,6 +507,10 @@ function handleEvent(ev: EventPayload, msg: ChatMessage) {
       msg.content = ev.message || '生成回答时发生错误'
       msg.error = true
       msg.pending = false
+      msg.citationComplete = false
+      if (msg.reasoning?.length) {
+        msg.reasoningStatus = 'failed'
+      }
       break
     case 'safety_block':
       msg.safetyBlock = (ev.reason as string) || ''
@@ -520,6 +525,8 @@ function chooseAudience(v: 'pro' | 'lay') {
   audience.value = v
   modeMenuOpen.value = false
   modelMenuOpen.value = false
+  // 快速模式不强制展示原文阅读器：切到快速时收起证据面板
+  if (v === 'lay') closeEvidencePanel()
 }
 
 async function ensureForms(msg: ChatMessage) {
@@ -543,9 +550,35 @@ async function restoreReasoningBatch(list: ChatMessage[]) {
       try {
         const trace = await getReasoningByMessage(message.messageId)
         message.traceId = trace.trace_id
-        message.reasoning = trace.events || []
+        message.reasoning = [...(trace.events || [])]
+          .sort((a, b) => a.sequence - b.sequence)
         message.reasoningEvidence = trace.evidence || []
         message.reasoningPersisted = true
+        // 历史消息不处于生成状态
+        message.pending = false
+        if (trace.status === 'failed') {
+          message.reasoningStatus = 'failed'
+        } else if (trace.status === 'warning') {
+          message.reasoningStatus = 'warning'
+        }
+        // 优先采用服务端记录的耗时；旧轨迹没有 duration_ms 时按起止时间兜底计算
+        let durationMs: number | undefined
+        if (typeof trace.duration_ms === 'number') {
+          durationMs = trace.duration_ms
+        } else {
+          const start = Date.parse(trace.started_at || '')
+          const end = Date.parse(trace.completed_at || '')
+          if (
+            Number.isFinite(start) &&
+            Number.isFinite(end) &&
+            end >= start
+          ) {
+            durationMs = end - start
+          }
+        }
+        if (durationMs !== undefined) {
+          message.reasoningDurationMs = durationMs
+        }
       } catch {
         // V1 旧消息没有推理轨迹或接口暂不可用：保持原样，不影响正文展示
       }
@@ -610,88 +643,38 @@ async function rate(msg: ChatMessage, rating: number) {
   }
   try {
     await sendFeedback(userMsg.content, msg.content, rating, activeId.value || '')
+    feedbackRatings[msg.id] = rating
     ElMessage.success(rating === 1 ? '感谢反馈' : '已记录，我们会改进')
   } catch {
     ElMessage.warning('反馈提交失败')
   }
 }
 
-function goAdmin() {
-  auth.restore()
-  if (auth.isAdmin) router.push('/admin')
-  else router.push('/login')
+async function favoriteAnswer(msg: ChatMessage) {
+  if (!msg.id) {
+    ElMessage.warning('该回答暂无可收藏标识')
+    return
+  }
+  try {
+    await addFavorite({
+      message_id: msg.id,
+      title: '用药咨询',
+      content: msg.content.slice(0, 20000),
+    })
+    ElMessage.success('已收藏')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '收藏失败')
+  }
 }
+
 </script>
 
 <template>
-  <div class="chat" :class="{ 'drawer-open': drawerOpen }">
-    <div v-if="drawerOpen" class="scrim" @click="drawerOpen = false" />
-
-    <!-- 侧栏 -->
-    <aside class="rail" aria-label="会话列表">
-      <div class="rail-head">
-        <a class="brand" href="/" @click.prevent="router.push('/')">
-          <BrandMark :size="18" />
-          <span class="brand-name">医疗安全问答</span>
-          <span class="brand-divider" aria-hidden="true"></span>
-          <span class="brand-en">MED · SAFETY</span>
-        </a>
-        <button class="rail-close" aria-label="关闭会话列表" @click="drawerOpen = false">
-          <AppIcon name="close" :size="16" />
-        </button>
-      </div>
-
-      <p class="rail-label">会话</p>
-      <button class="new-session" @click="newSessionAndClose">新建会话</button>
-
-      <nav class="sessions scroll-x">
-        <template v-for="g in groups" :key="g.label">
-          <p class="group-label">{{ g.label }}</p>
-          <div
-            v-for="c in g.items"
-            :key="c.id"
-            class="session"
-            :class="{ active: c.id === activeId }"
-            role="button"
-            tabindex="0"
-            :title="timeLabel(c)"
-            @click="switchSession(c)"
-            @keydown.enter="switchSession(c)"
-          >
-            <AppIcon name="chatlinesquare" :size="14" class="session-icon" />
-            <span class="session-title">{{ c.title }}</span>
-            <button class="session-del" aria-label="删除会话" @click.stop="removeSession(c)">
-              <AppIcon name="delete" :size="14" />
-            </button>
-          </div>
-        </template>
-        <div v-if="!conversations.length" class="rail-empty">
-          <p>暂无历史会话</p>
-          <span>提问后会自动保存在这里</span>
-        </div>
-      </nav>
-
-      <div class="rail-foot">
-        <div class="identity">
-          <span class="avatar">{{ identityLetter }}</span>
-          <div class="identity-body">
-            <span class="identity-name">{{ identityName }}</span>
-            <span class="identity-desc">{{ identityDesc }}</span>
-          </div>
-        </div>
-        <button class="rail-admin" @click="goAdmin">
-          <AppIcon name="menu" :size="14" />
-          <span>管理后台</span>
-        </button>
-      </div>
-    </aside>
+  <div class="chat">
 
     <!-- 主区 -->
     <main class="main">
       <header class="main-head">
-        <button class="menu-btn" aria-label="打开会话列表" @click="drawerOpen = true">
-          <AppIcon name="menu" :size="16" />
-        </button>
         <div class="head-title">
           <span class="crumb">咨询台 /</span>
           <span class="head-name">用药咨询</span>
@@ -763,6 +746,8 @@ function goAdmin() {
                     :evidence="m.reasoningEvidence || []"
                     :pending="m.pending"
                     :persisted="m.reasoningPersisted"
+                    :duration-ms="m.reasoningDurationMs"
+                    :status="m.reasoningStatus"
                   />
 
                   <template v-if="m.pending && !m.content">
@@ -783,24 +768,100 @@ function goAdmin() {
                       <span class="chip">
                         <span class="dot dot--grey" aria-hidden="true"></span>{{ audience === 'lay' ? '快速' : '专业' }}
                       </span>
+                      <span
+                        v-if="audience === 'pro' && m.citationComplete && m.citation && (m.sources?.length || m.citations?.length)"
+                        class="chip"
+                        :class="m.citation.ok ? 'chip--ok' : 'chip--risk'"
+                        :title="m.citation.ok ? '回答中的引用已通过来源校验' : '部分引用未通过来源校验，请点击引用核对原文'"
+                      >
+                        <span class="dot" aria-hidden="true"></span>{{ m.citation.ok ? '证据已核验' : '引用待核验' }}
+                      </span>
                     </header>
 
                     <div class="card-body">
-                      <p class="conclusion">{{ conclusionOf(formOf(m)!) }}</p>
+                      <p class="conclusion">
+                        <CitationText
+                          v-if="audience === 'pro' && m.sources?.length"
+                          :text="conclusionOf(formOf(m)!)"
+                          :sources="m.sources"
+                          :citations="m.citations"
+                          :active-number="evidenceMessageId === m.id ? activeEvidenceNumber : null"
+                          @open="openMessageCitation(m, $event)"
+                        />
+                        <template v-else>{{ conclusionOf(formOf(m)!) }}</template>
+                      </p>
 
                       <div v-for="(b, bi) in noteBlocksOf(formOf(m)!)" :key="bi" class="note-block">
-                        <p class="note-title">{{ b.title }}</p>
-                        <p class="note-text">{{ b.text }}</p>
+                        <button
+                          type="button"
+                          class="note-toggle"
+                          :aria-expanded="isNoteOpen(m.id, bi)"
+                          :aria-controls="`note-${m.id}-${bi}`"
+                          @click="toggleNote(m.id, bi)"
+                        >
+                          <span class="note-title">{{ b.title }}</span>
+                          <svg
+                            class="note-chevron"
+                            :class="{ open: isNoteOpen(m.id, bi) }"
+                            width="12"
+                            height="12"
+                            viewBox="0 0 12 12"
+                            fill="none"
+                            aria-hidden="true"
+                          >
+                            <path d="m3 4.5 3 3 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                          </svg>
+                        </button>
+                        <div v-if="isNoteOpen(m.id, bi)" :id="`note-${m.id}-${bi}`" class="note-body">
+                          <p class="note-text">
+                            <CitationText
+                              v-if="audience === 'pro' && m.sources?.length"
+                              :text="b.text"
+                              :sources="m.sources"
+                              :citations="m.citations"
+                              :active-number="evidenceMessageId === m.id ? activeEvidenceNumber : null"
+                              @open="openMessageCitation(m, $event)"
+                            />
+                            <template v-else>{{ b.text }}</template>
+                          </p>
+                        </div>
                       </div>
 
                       <div v-if="sourcesOf(m).length" class="sources">
                         <p class="sources-label">
                           <AppIcon name="book" :size="14" />
-                          <span>说明书出处</span>
+                          <span>引用来源</span>
+                          <span class="sources-count">{{ sourcesOf(m).length }} 条证据</span>
                         </p>
-                        <ul>
-                          <li v-for="(s, i) in sourcesOf(m)" :key="i">
-                            {{ s.drug }}说明书<span v-if="s.section"> ·【{{ s.section }}】</span>
+                        <ul class="source-list">
+                          <li v-for="(s, i) in sourcesOf(m)" :key="s.evidence_id || `${m.id}-${i}`">
+                            <button
+                              type="button"
+                              class="source-item"
+                              :class="{
+                                active: evidenceMessageId === m.id && activeEvidenceNumber === i + 1,
+                              }"
+                              @click="openMessageCitation(m, i + 1)"
+                            >
+                              <span class="source-num">[{{ i + 1 }}]</span>
+                              <span class="source-name">
+                                {{ s.title || `${s.drug}说明书` }}
+                                <span v-if="s.section" class="source-section">·【{{ s.section }}】</span>
+                              </span>
+                              <span v-if="s.location_available" class="source-loc">
+                                {{
+                                  s.document_format === 'pdf' && s.page_number
+                                    ? `第 ${s.page_number} 页`
+                                    : s.line_start
+                                      ? `第 ${s.line_start} 行`
+                                      : '已定位'
+                                }}
+                              </span>
+                              <span v-else-if="s.source_type === 'ddi_database'" class="source-loc">
+                                数据库证据
+                              </span>
+                              <span class="source-open">查看原文 →</span>
+                            </button>
                           </li>
                         </ul>
                       </div>
@@ -822,8 +883,17 @@ function goAdmin() {
 
                     <footer class="card-foot">
                       <div class="foot-actions">
-                        <button @click="rate(m, 1)">有帮助</button>
-                        <button @click="rate(m, -1)">没帮助</button>
+                        <button
+                          :class="{ on: feedbackRatings[m.id] === 1 }"
+                          :disabled="!!feedbackRatings[m.id]"
+                          @click="rate(m, 1)"
+                        >有帮助</button>
+                        <button
+                          :class="{ on: feedbackRatings[m.id] === -1 }"
+                          :disabled="!!feedbackRatings[m.id]"
+                          @click="rate(m, -1)"
+                        >没帮助</button>
+                        <button type="button" @click="favoriteAnswer(m)">收藏</button>
                       </div>
                     </footer>
                   </template>
@@ -1010,7 +1080,7 @@ function goAdmin() {
                   @click="send"
                 >
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                    <path d="M8 12.5v-9M4.5 7 8 3.5 11.5 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M2.5 7.2 13.5 2.5 8.8 13.5 7.2 8.8 2.5 7.2Z M7.2 8.8 13.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
                   </svg>
                   <span class="sr-only">{{ sending ? '生成中' : '发送' }}</span>
                 </button>
@@ -1022,50 +1092,109 @@ function goAdmin() {
         </div>
       </div>
     </main>
+
+    <!-- 专业模式：全局复用的右侧证据侧边栏（答案 [n] 引用 → 证据卡片 + 原文定位高亮） -->
+    <div
+      v-if="evidenceOpen && evidenceMessage"
+      class="evidence-scrim"
+      aria-hidden="true"
+      @click="closeEvidencePanel"
+    ></div>
+    <EvidencePanel
+      v-if="evidenceOpen && evidenceMessage"
+      :sources="evidenceSources"
+      :citations="evidenceCitations"
+      :active-number="activeEvidenceNumber"
+      @select="activeEvidenceNumber = $event"
+      @close="closeEvidencePanel"
+    />
   </div>
 </template>
 
 <style scoped>
 .chat {
   display: flex;
-  height: 100vh;
+  height: 100%;
+  min-height: 0;
   overflow: hidden;
-  background: var(--canvas);
+  background: transparent;
 }
 
 /* ============================================================
    侧栏 230
    ============================================================ */
 .rail {
+  position: relative;
+  z-index: 10;
   width: var(--sidebar);
   min-width: var(--sidebar);
+  height: 100%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--canvas-2);
-  border-right: 1px solid var(--line);
+  overflow: hidden;
+  background: #f7f7f5;
+  border-right: 1px solid #e7e7e4;
 }
 
-.rail-head {
+.rail-brand {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  height: var(--size-64);
-  padding: 0 var(--space-3);
+  gap: 8px;
+  margin: 0 12px 8px;
+  padding: 12px 4px 8px;
   flex-shrink: 0;
 }
 
-.rail-head .brand {
-  gap: 6px;
+.rail-brand-link {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
 }
 
-.rail-head .brand-name {
-  font-size: var(--text-13);
+.rail-brand-text {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
 }
 
-.rail-head .brand-en {
-  font-size: 9px;
-  letter-spacing: 0.06em;
+.rail-brand-text strong {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.rail-brand-text span {
+  font-size: var(--text-11);
+  color: #8b8b86;
+}
+
+.rail-pill {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  height: 22px;
+  margin-left: auto;
+  padding: 0 8px;
+  border-radius: var(--radius-full);
+  background: #ececeb;
+  color: #5f5f5a;
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.rail-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 12px 8px;
+  flex-shrink: 0;
 }
 
 .rail-close {
@@ -1074,95 +1203,167 @@ function goAdmin() {
   justify-content: center;
   width: var(--size-32);
   height: var(--size-32);
-  border: 0;
-  background: transparent;
+  flex-shrink: 0;
+  border: 1px solid var(--line);
+  background: var(--surface);
   color: var(--ink-2);
   cursor: pointer;
   border-radius: var(--radius-6);
 }
 
+.rail-search-wrap {
+  position: relative;
+  margin-top: 4px;
+  padding: 0 12px 8px;
+  flex-shrink: 0;
+}
+
+.rail-search {
+  height: 34px;
+  padding-right: var(--space-6);
+  border-color: #e3e3df;
+  border-radius: 10px;
+  background: #fff;
+  font-size: var(--text-12);
+}
+
+.rail-search-clear {
+  position: absolute;
+  top: 50%;
+  right: calc(var(--space-3) + var(--space-2));
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-4);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: var(--text-14);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.rail-search-clear:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
 .rail-label {
-  padding: var(--space-2) var(--space-4) var(--space-2);
-  font-size: var(--text-11);
-  color: var(--ink-4);
+  flex-shrink: 0;
+  padding: 8px 22px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: #8b8b86;
 }
 
 .new-session {
-  height: 36px;
-  margin: var(--space-1) var(--space-4) var(--space-3);
-  border: 1px solid var(--black);
-  border-radius: var(--radius-6);
-  background: var(--black);
-  color: var(--ink-inverse);
-  font-size: var(--text-13);
-  font-weight: 500;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: #efefed;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: left;
   cursor: pointer;
-  transition: background-color var(--duration-2) var(--ease-out);
+  transition: background-color 0.18s ease;
 }
 
 .new-session:hover {
-  background: var(--black-hover);
+  background: #e8e8e5;
+}
+
+.new-session-icon {
+  flex-shrink: 0;
+  color: var(--ink);
 }
 
 .sessions {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 0 var(--space-2) var(--space-4);
+  overscroll-behavior: contain;
+  padding: 0 8px 8px;
 }
 
 .group-label {
-  padding: var(--space-4) var(--space-2) var(--space-1);
+  padding: 10px 10px 2px;
   font-size: var(--text-11);
-  color: var(--ink-4);
+  color: #8b8b86;
 }
 
 .session {
+  position: relative;
   display: grid;
-  grid-template-columns: var(--size-16) minmax(0, 1fr) var(--size-24);
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  column-gap: var(--space-2);
-  height: 34px;
-  padding: 0 var(--space-2);
-  border-radius: var(--radius-6);
+  column-gap: 8px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
   cursor: pointer;
-  transition: background-color var(--duration-1) var(--ease-out);
+  transition: background-color 0.18s ease;
 }
 
 .session:hover {
-  background: var(--surface-3);
+  background: rgba(0, 0, 0, 0.04);
 }
 
 .session.active {
-  background: var(--surface);
-}
-
-.session-icon {
-  opacity: 0.55;
+  background: #ebebe9;
 }
 
 .session-title {
-  font-size: var(--text-13);
-  color: var(--ink);
-  white-space: nowrap;
   overflow: hidden;
+  font-size: var(--text-13);
+  color: #3a3a37;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .session.active .session-title {
+  color: var(--ink);
   font-weight: 600;
 }
 
+.session-time {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--ink-4);
+  transition: opacity 0.16s ease;
+}
+
 .session-del {
+  position: absolute;
+  top: 50%;
+  right: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: var(--size-24);
-  height: var(--size-24);
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   background: transparent;
-  border-radius: var(--radius-4);
+  border-radius: 6px;
   cursor: pointer;
+  opacity: 0;
+  transform: translateY(-50%);
+  transition: opacity 0.16s ease, background-color 0.16s ease;
+}
+
+.session-del :deep(img) {
+  filter: grayscale(1) brightness(0.4);
+}
+
+.session:hover .session-time {
   opacity: 0;
 }
 
@@ -1171,7 +1372,7 @@ function goAdmin() {
 }
 
 .session-del:hover {
-  background: var(--surface-2);
+  background: rgba(0, 0, 0, 0.06);
   opacity: 1;
 }
 
@@ -1188,33 +1389,58 @@ function goAdmin() {
   color: var(--ink-4);
 }
 
+.rail-clear {
+  appearance: none;
+  margin-top: var(--space-2);
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: var(--text-12);
+  color: var(--ink-2);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.rail-clear:hover {
+  color: var(--ink);
+}
+
 .rail-foot {
   flex-shrink: 0;
-  border-top: 1px solid var(--line);
-  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid #e7e7e4;
+  padding: 12px;
+  background: transparent;
+}
+
+.rail-foot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
 }
 
 .identity {
   display: flex;
+  flex: 1;
+  min-width: 0;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-1) 0 var(--space-3);
 }
 
 .avatar {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: var(--radius-6);
-  /* 外 6 - 内边距 0：内文字无圆角，保持同心 */
-  background: var(--surface-3);
-  border: 1px solid var(--line);
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: #1fa36b;
+  color: #fff;
   font-size: var(--text-12);
   font-weight: 600;
-  color: var(--ink-2);
-  flex-shrink: 0;
 }
 
 .identity-body {
@@ -1225,35 +1451,46 @@ function goAdmin() {
 }
 
 .identity-name {
+  overflow: hidden;
   font-size: var(--text-13);
   font-weight: 600;
   line-height: 1.3;
+  color: var(--ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .identity-desc {
+  overflow: hidden;
   font-size: var(--text-11);
-  color: var(--ink-3);
+  color: #8b8b86;
   line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rail-admin {
-  display: flex;
+  display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
-  gap: var(--space-2);
-  width: 100%;
+  justify-content: center;
+  width: 32px;
   height: 32px;
-  padding: 0 var(--space-2);
+  padding: 0;
   border: 0;
-  border-radius: var(--radius-6);
+  border-radius: 8px;
   background: transparent;
-  font-size: var(--text-13);
-  color: var(--ink-2);
+  color: #5f5f5a;
   cursor: pointer;
-  text-align: left;
+  transition: background-color 0.18s ease, color 0.18s ease;
+}
+
+.rail-admin :deep(img) {
+  filter: grayscale(1) brightness(0.4);
 }
 
 .rail-admin:hover {
-  background: var(--surface-3);
+  background: #ececeb;
   color: var(--ink);
 }
 
@@ -1262,10 +1499,12 @@ function goAdmin() {
    ============================================================ */
 .main {
   flex: 1;
+  min-height: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  min-width: 0;
-  background: var(--canvas);
+  overflow: hidden;
+  background: transparent;
 }
 
 .menu-btn {
@@ -1287,7 +1526,10 @@ function goAdmin() {
   gap: var(--space-6);
   height: var(--size-64);
   padding: 0 var(--space-8);
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line-glass);
+  background: rgba(255, 255, 255, 0.36);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
   flex-shrink: 0;
 }
 
@@ -1313,8 +1555,9 @@ function goAdmin() {
 
 .thread {
   flex: 1;
-  overflow-y: auto;
   min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .thread-inner {
@@ -1359,9 +1602,12 @@ function goAdmin() {
   width: 100%;
   min-height: 48px;
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-glass);
   border-radius: var(--radius-8);
-  background: var(--surface);
+  background: var(--surface-glass);
+  box-shadow: var(--shadow-card);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
   text-align: left;
   cursor: pointer;
   transition: border-color var(--duration-2) var(--ease-out),
@@ -1448,13 +1694,25 @@ function goAdmin() {
 }
 
 .answer-card {
-  background: var(--surface);
-  border: 1px solid var(--line);
+  background: var(--surface-glass-strong);
+  border: 1px solid var(--line-glass);
   border-radius: var(--radius-12);
+  box-shadow: var(--shadow-soft);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
   padding: var(--space-6);
 }
 
 .answer-card.is-error .card-title {
+  color: var(--danger);
+}
+
+.answer-card.is-emergency {
+  border-left: 3px solid var(--danger);
+  background: var(--danger-soft);
+}
+
+.answer-card.is-emergency .card-title {
   color: var(--danger);
 }
 
@@ -1489,13 +1747,46 @@ function goAdmin() {
 }
 
 .note-block {
-  margin-top: var(--space-4);
+  margin-top: var(--space-2);
+  border-top: 1px solid var(--line);
+}
+
+.note-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-2) 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
 }
 
 .note-title {
   font-size: var(--text-12);
   font-weight: 600;
   color: var(--ink-2);
+}
+
+.note-toggle:hover .note-title {
+  color: var(--ink);
+}
+
+.note-chevron {
+  flex-shrink: 0;
+  color: var(--ink-4);
+  transition: transform var(--duration-2) var(--ease-out);
+}
+
+.note-chevron.open {
+  transform: rotate(180deg);
+}
+
+.note-body {
+  padding-bottom: var(--space-2);
 }
 
 .note-text {
@@ -1506,7 +1797,7 @@ function goAdmin() {
   white-space: pre-wrap;
 }
 
-/* 说明书出处 */
+/* 引用来源（专业模式：可点击打开证据面板） */
 .sources {
   margin-top: var(--space-5);
 }
@@ -1519,26 +1810,95 @@ function goAdmin() {
   color: var(--ink-3);
 }
 
-.sources ul {
+.sources-count {
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  background: var(--surface-2);
+  color: var(--ink-3);
+  font-size: 10px;
+  line-height: 16px;
+}
+
+.source-list {
   margin-top: var(--space-2);
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
+  gap: 4px;
 }
 
-.sources li {
-  position: relative;
-  padding-left: var(--space-3);
+.source-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-6);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  transition: background-color var(--duration-2) var(--ease-out),
+    border-color var(--duration-2) var(--ease-out);
+}
+
+.source-item:hover {
+  background: var(--surface-2);
+}
+
+.source-item.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.source-num {
+  flex-shrink: 0;
   font-size: var(--text-12);
-  line-height: 1.7;
+  font-weight: 600;
+  color: var(--accent-hover);
+}
+
+.source-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-12);
   color: var(--ink-2);
 }
 
-.sources li::before {
-  content: '·';
-  position: absolute;
-  left: 0;
-  color: var(--ink-4);
+.source-section {
+  color: var(--ink-3);
+}
+
+.source-loc {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.source-open {
+  flex-shrink: 0;
+  font-size: var(--text-11);
+  color: var(--accent-hover);
+  white-space: nowrap;
+}
+
+.evidence-scrim {
+  display: none;
+}
+
+@media (max-width: 1180px) {
+  .evidence-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 35;
+    background: rgba(26, 26, 26, 0.32);
+  }
 }
 
 /* 就医指征 */
@@ -1596,6 +1956,21 @@ function goAdmin() {
 
 .foot-actions button:hover {
   color: var(--ink);
+}
+
+.foot-actions button.on {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.foot-actions button:disabled {
+  cursor: default;
+}
+
+.foot-actions button:disabled:not(.on) {
+  color: var(--ink-4);
 }
 
 /* typing */
@@ -1665,8 +2040,11 @@ function goAdmin() {
 
 /* ---------- 输入区 ---------- */
 .composer {
+  position: relative;
+  z-index: 2;
   flex-shrink: 0;
   padding: 0 var(--space-8) var(--space-4);
+  background: linear-gradient(to top, rgba(247, 247, 243, 0.92), rgba(247, 247, 243, 0));
 }
 
 .composer-inner {
@@ -1681,9 +2059,12 @@ function goAdmin() {
   flex-direction: column;
   gap: var(--space-2);
   padding: var(--space-3);
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-glass);
   border-radius: var(--radius-12);
-  background: var(--surface);
+  background: var(--surface-glass-strong);
+  box-shadow: var(--shadow-soft);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
+  backdrop-filter: blur(22px) saturate(150%);
   transition: border-color var(--duration-2) var(--ease-out);
 }
 
@@ -2070,7 +2451,7 @@ function goAdmin() {
 
 @media (max-width: 768px) {
   .chat {
-    height: 100dvh;
+    height: 100%;
     flex-direction: column;
   }
 
@@ -2100,6 +2481,9 @@ function goAdmin() {
 
   .rail-close {
     display: inline-flex;
+  }
+  .rail-pill {
+    display: none;
   }
 
   .main {

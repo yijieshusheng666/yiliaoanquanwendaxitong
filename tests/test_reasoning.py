@@ -447,3 +447,31 @@ def test_persistence_failure_does_not_break_qa(reasoning_db, monkeypatch):
     assert done["trace_id"] and done["message_id"]
     # 真实库里没有这条轨迹
     assert ReasoningRepository().get_trace(done["trace_id"]) is None
+
+
+def test_done_includes_duration_and_completed_status(reasoning_db):
+    cid = ch.create_conversation("anon_owner_duration_0001")
+    events = _collect(answer_stream("胸痛怎么办？", conversation_id=cid))
+    done = events[-1]
+    assert done["type"] == "done"
+    assert done["reasoning_status"] == "completed"
+    assert isinstance(done["reasoning_duration_ms"], int)
+    assert done["reasoning_duration_ms"] >= 0
+
+    trace = ReasoningRepository().get_trace(done["trace_id"])
+    assert trace is not None
+    assert trace["duration_ms"] == done["reasoning_duration_ms"]
+
+
+def test_failed_done_reports_failed_reasoning_status(reasoning_db, monkeypatch):
+    monkeypatch.setattr(service, "get_knowledge_base", lambda: _FailingKB())
+    cid = ch.create_conversation("anon_owner_duration_0002")
+    events = _collect(answer_stream(
+        "布洛芬的用法用量是什么？", online=False, conversation_id=cid))
+    done = events[-1]
+    assert done["type"] == "done" and done["path"] == "error"
+    assert done["reasoning_status"] == "failed"
+    assert isinstance(done["reasoning_duration_ms"], int)
+    trace = ReasoningRepository().get_trace(done["trace_id"])
+    assert trace is not None and trace["status"] == "failed"
+    assert trace["duration_ms"] == done["reasoning_duration_ms"]
