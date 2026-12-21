@@ -54,14 +54,31 @@ def model_chain() -> List[str]:
 
 
 def _build_custom_llm(active: dict, timeout: int):
-    """自定义模型统一走 LiteLLM，支持 OpenAI 兼容、Anthropic、Gemini、Ollama 等协议。"""
-    from langchain_community.chat_models import ChatLiteLLM
-
+    """自定义模型适配：OpenAI 兼容协议直连，其余协议走 LiteLLM。"""
     from app.core.custom_models import chat_model_id, resolve_base, resolve_protocol
 
     protocol = resolve_protocol(active.get("protocol"), active.get("base_url"),
                                 active.get("model"))
     base_url = resolve_base(protocol, active.get("base_url"))
+
+    # OpenAI 兼容网关（含智谱 GLM / OpenRouter 等）直接用 ChatOpenAI，
+    # 不依赖 LiteLLM；此前统一走 ChatLiteLLM 导致未安装 litellm 时 Agent 直接报错。
+    if protocol in ("openai", "openrouter"):
+        from langchain_openai import ChatOpenAI
+
+        return ChatOpenAI(
+            model=active["model"],
+            api_key=active.get("api_key") or None,
+            base_url=base_url or None,
+            temperature=LLM_TEMPERATURE,
+            max_tokens=MAX_TOKENS,
+            timeout=timeout,
+            streaming=True,
+            max_retries=0,
+        )
+
+    from langchain_community.chat_models import ChatLiteLLM
+
     model_kwargs = {}
     if protocol == "azure" and active.get("api_version"):
         model_kwargs["api_version"] = active["api_version"]

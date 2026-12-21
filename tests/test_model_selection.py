@@ -169,3 +169,12 @@ def test_rag_stream_passes_model_id(api_env, monkeypatch):
     events = asyncio.run(collect())
     assert seen["model_id"] == "m_abc"
     assert any(ev.get("type") == "token" for ev in events)
+
+
+def test_openai_compatible_custom_model_does_not_require_litellm(api_env):
+    model = _add_model()
+    active = cm.get_model(model["id"])
+    from langchain_openai import ChatOpenAI
+
+    llm = llm_provider._build_custom_llm(active, 45)
+    assert isinstance(llm, ChatOpenAI)
