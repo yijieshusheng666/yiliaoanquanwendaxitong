@@ -23,8 +23,8 @@ import hashlib
 import os
 import re
 import time
-from contextlib import suppress
-from typing import AsyncGenerator, Dict, List, Optional
+from contextlib import asynccontextmanager, suppress
+from typing import AsyncGenerator, AsyncIterator, Dict, List, Optional
 
 from langchain.agents import AgentExecutor, create_react_agent
 from langchain.prompts import PromptTemplate
@@ -78,6 +78,36 @@ def _llm_semaphore() -> asyncio.Semaphore:
         sem = asyncio.Semaphore(MAX_CONCURRENT_LLM)
         _LLM_SEMAPHORES[key] = sem
     return sem
+
+
+@asynccontextmanager
+async def _timeout(seconds: float) -> AsyncIterator[None]:
+    """跨 Python 3.10/3.11 的超时上下文（生产服务器为 3.10，无 asyncio.timeout）。"""
+    native_timeout = getattr(asyncio, "timeout", None)
+    if native_timeout is not None:
+        async with native_timeout(seconds):
+            yield
+        return
+
+    loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    expired = False
+
+    def _cancel_on_timeout() -> None:
+        nonlocal expired
+        expired = True
+        if current is not None and not current.done():
+            current.cancel()
+
+    handle = loop.call_later(max(0.0, float(seconds)), _cancel_on_timeout)
+    try:
+        yield
+    except asyncio.CancelledError:
+        if expired:
+            raise asyncio.TimeoutError() from None
+        raise
+    finally:
+        handle.cancel()
 
 
 def _index_version_name() -> Optional[str]:
@@ -706,7 +736,7 @@ async def _agent_stream(question, history, kb, docs, recorder=None,
             # 整个 Agent 执行套一个总预算：ReAct 多轮 + 主模型限流挂住时，
             # 不设总上限会累加到分钟级（实测 237s）。超时即换下一个模型。
             async with _llm_semaphore():
-                async with asyncio.timeout(AGENT_TIMEOUT):
+                async with _timeout(AGENT_TIMEOUT):
                     task = asyncio.create_task(executor.ainvoke(
                         {
                             "input": question,
