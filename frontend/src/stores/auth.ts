@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import * as authApi from '@/api/auth'
-import { setToken, clearToken, setStoredUser, getStoredUser } from '@/api/http'
+import { ApiError, setToken, clearToken, setStoredUser, getStoredUser, getToken } from '@/api/http'
 
 interface AuthState {
   user: { id: number; username: string; role?: string } | null
@@ -21,11 +21,38 @@ export const useAuthStore = defineStore('auth', {
   actions: {
     restore() {
       if (!this.initialized) {
+        const token = getToken()
         const stored = getStoredUser()
-        this.user = stored ? { username: stored.username, id: 0, role: stored.role } : null
+        if (!token) {
+          // 旧版本/清理不完整时可能残留 medsafe_user 但没有 token；
+          // 这种情况不能把用户当成已登录管理员。
+          clearToken()
+          this.user = null
+        } else {
+          this.user = stored ? { username: stored.username, id: 0, role: stored.role } : null
+        }
         this.initialized = true
       }
       return this.user
+    },
+    /** 进入后台或恢复登录态时向后端校验 token，失效则清理残留本地状态。 */
+    async validate(): Promise<boolean> {
+      this.restore()
+      if (!getToken()) {
+        this.clearLocal()
+        return false
+      }
+      try {
+        const res = await authApi.me()
+        setStoredUser({ username: res.user.username, role: res.user.role })
+        this.user = { id: res.user.id, username: res.user.username, role: res.user.role }
+        return res.user.role === 'admin'
+      } catch (e) {
+        if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+          this.clearLocal()
+        }
+        return false
+      }
     },
     async login(username: string, password: string) {
       const res = await authApi.login(username, password)

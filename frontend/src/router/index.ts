@@ -1,9 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { getStoredUser } from '@/api/http'
 import UserLayout from '@/layouts/UserLayout.vue'
 import AdminLayout from '@/layouts/AdminLayout.vue'
-
-const requireAdmin = () => (getStoredUser()?.role === 'admin' ? true : { path: '/login' })
+import { useAuthStore } from '@/stores/auth'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -73,13 +71,12 @@ const router = createRouter({
       path: '/admin',
       name: 'admin',
       component: () => import('@/views/AdminView.vue'),
-      beforeEnter: requireAdmin,
+      meta: { requiresAdmin: true },
     },
     {
       path: '/admin',
       component: AdminLayout,
       meta: { requiresAdmin: true },
-      beforeEnter: requireAdmin,
       children: [
         {
           path: 'dashboard',
@@ -121,9 +118,12 @@ const router = createRouter({
   ],
 })
 
-router.beforeEach((to) => {
-  if (to.meta.requiresAdmin && getStoredUser()?.role !== 'admin') {
-    return { path: '/login' }
+router.beforeEach(async (to) => {
+  if (!to.meta.requiresAdmin) return true
+  const auth = useAuthStore()
+  const ok = await auth.validate()
+  if (!ok) {
+    return { path: '/login', query: { redirect: to.fullPath } }
   }
   return true
 })

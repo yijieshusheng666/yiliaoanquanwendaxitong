@@ -54,8 +54,10 @@ def get_optional_user(
 
 
 def require_admin(user: Optional[dict] = Depends(get_optional_user)) -> dict:
-    """管理员专用依赖：非 admin 抛出 403。"""
-    if user is None or user.get("role") != ROLE_ADMIN:
+    """管理员专用依赖：无有效 token 返回 401（需重新登录），非 admin 返回 403。"""
+    if user is None:
+        raise HTTPException(status_code=401, detail="登录已失效，请重新登录管理员账号")
+    if user.get("role") != ROLE_ADMIN:
         raise HTTPException(status_code=403, detail="需要管理员权限")
     return user
 

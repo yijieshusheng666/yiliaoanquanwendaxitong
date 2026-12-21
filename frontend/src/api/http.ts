@@ -52,6 +52,13 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
     } catch {
       /* 非 JSON 响应 */
     }
+    // 管理员接口返回 401：本地登录态已失效，清理并回登录页（403 保持当前页提示）
+    if (resp.status === 401 && url.startsWith('/api/admin')
+        && typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')) {
+      clearToken()
+      const back = encodeURIComponent(window.location.pathname + window.location.search)
+      window.location.assign(`/login?redirect=${back}`)
+    }
     throw new ApiError(resp.status, detail)
   }
   return (await resp.json()) as T
