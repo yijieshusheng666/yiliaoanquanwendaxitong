@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import AppIcon from '@/components/AppIcon.vue'
+import ActionConfirmDialog from '@/components/ActionConfirmDialog.vue'
 import BrandMark from '@/components/BrandMark.vue'
 import SidebarNavigation from '@/components/layout/SidebarNavigation.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -40,9 +41,18 @@ async function startNewSession() {
   }
 }
 
-function switchSession(c: Conversation) {
-  conv.setActive(c.id)
-  router.push({ path: '/chat', query: { session_id: c.id } })
+const pendingSession = ref<Conversation | null>(null)
+
+function restoreSession() {
+  const item = pendingSession.value
+  if (!item) return
+  pendingSession.value = null
+  router.push({ path: '/chat', query: { session_id: item.id } })
+}
+
+function switchSession(item: Conversation) {
+  if (route.path === '/chat' && route.query.session_id === item.id) return
+  pendingSession.value = item
 }
 
 async function removeSession(c: Conversation) {
@@ -126,7 +136,9 @@ onMounted(async () => {
           tabindex="0"
           :title="timeLabel(c)"
           @click="switchSession(c)"
-          @keydown.enter="switchSession(c)"
+          aria-haspopup="dialog"
+          @keydown.enter.self="switchSession(c)"
+          @keydown.space.self.prevent="switchSession(c)"
         >
           <span class="ws-session-title">{{ c.title }}</span>
           <span class="ws-session-time">{{ timeLabel(c) }}</span>
@@ -174,6 +186,13 @@ onMounted(async () => {
   <div class="order-2 flex h-[58px] w-full shrink-0 items-center border-t border-[#e7e7e4] bg-[#f7f7f5] md:hidden">
     <SidebarNavigation mode="responsive" />
   </div>
+  <ActionConfirmDialog
+    v-if="pendingSession"
+    action="restore"
+    :subject="pendingSession.title || '未命名会话'"
+    @cancel="pendingSession = null"
+    @confirm="restoreSession"
+  />
 </template>
 
 <style scoped>

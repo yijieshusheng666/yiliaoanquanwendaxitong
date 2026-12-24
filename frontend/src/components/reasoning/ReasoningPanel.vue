@@ -1,304 +1,241 @@
 <template>
   <div v-if="events.length" class="reasoning-panel">
-    <!-- ZCode 风格的单行折叠标题 -->
     <button
       type="button"
       class="reasoning-header"
       :aria-expanded="expanded"
-      @click="toggle"
+      :aria-controls="timelineId"
+      @click="userExpanded = !expanded"
     >
-      <span class="header-left">
-        <span class="brain-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none">
-            <path
-              d="M12 3a4 4 0 0 0-4 4v.3a3.5 3.5 0 0 0-2 6.2A3.5 3.5 0 0 0 9.5 19H12V3Z"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linejoin="round"
-            />
-            <path
-              d="M12 3a4 4 0 0 1 4 4v.3a3.5 3.5 0 0 1 2 6.2 3.5 3.5 0 0 1-3.5 5.5H12V3Z"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linejoin="round"
-            />
-            <path
-              d="M8 9h4m-4 4h4m4-4h-4m4 4h-4"
-              stroke="currentColor"
-              stroke-width="1.3"
-            />
-          </svg>
-        </span>
-
-        <span class="reasoning-label">
-          {{ headerLabel }}
-        </span>
-
-        <span
-          v-if="pending"
-          class="streaming-indicator"
-          aria-label="正在分析"
-        ></span>
-
-        <span v-if="pending" class="event-count">
-          {{ completedCount }}/{{ events.length }}
-        </span>
-
-        <span v-else-if="durationText" class="duration">
-          {{ durationText }}
-        </span>
-      </span>
-
-      <span
-        class="chevron"
-        :class="{ open: expanded }"
-        aria-hidden="true"
-      >
-        <svg viewBox="0 0 16 16" fill="none">
-          <path
-            d="m4 6 4 4 4-4"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-      </span>
+      <svg class="brain-icon" :class="{ thinking: pending }" viewBox="0 0 24 24"
+        fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"
+        stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 5a3 3 0 0 0-6 0v1a4 4 0 0 0-2 6.6A4 4 0 0 0 5 19a4 4 0 0 0 7 1V5Zm0 0a3 3 0 0 1 6 0v1a4 4 0 0 1 2 6.6 4 4 0 0 1-1 6.4 4 4 0 0 1-7 1"/>
+        <path d="M6 6a3 3 0 0 0 3 3m9-3a3 3 0 0 1-3 3M4 12.6l2 1.2m14-1.2-2 1.2M8 17a4 4 0 0 1 4-4 4 4 0 0 1 4 4"/>
+      </svg>
+      <span class="reasoning-label" :class="tone">{{ headerLabel }}</span>
+      <span v-if="durationText" class="duration">{{ durationText }}</span>
+      <span v-if="pending && !expanded" class="current-step">{{ currentStep }}</span>
+      <svg class="chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.7"
+          stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
     </button>
 
-    <!-- 收起时保留当前执行状态 -->
-    <div
-      v-if="!expanded"
-      class="collapsed-summary"
-    >
-      {{ latestDetail }}
-    </div>
-
-    <!-- 展开显示完整分析过程 -->
-    <Transition name="reasoning">
-      <div v-if="expanded" class="reasoning-content">
-        <ReasoningTimeline
-          :events="events"
-          :evidence="evidence"
-        />
+    <div :id="timelineId" class="timeline-fold" :class="{ expanded }" :inert="!expanded">
+      <div class="timeline-clip">
+        <div v-if="hasOpened" class="reasoning-content">
+          <ReasoningTimeline :events="events" :evidence="evidence" :pending="pending" />
+        </div>
       </div>
-    </Transition>
-
-    <div
-      v-if="persisted === false"
-      class="persist-warning"
-    >
-      本次分析过程未能保存到历史记录。
     </div>
+    <p v-if="!pending && persisted === false" class="persist-warning">本次分析过程未能保存到历史记录。</p>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
 import ReasoningTimeline from './ReasoningTimeline.vue'
-import type {
-  ReasoningEvent,
-  ReasoningEvidenceItem,
-} from '@/types'
+import type { ReasoningEvent, ReasoningEvidenceItem } from '@/types'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   events: ReasoningEvent[]
   evidence?: ReasoningEvidenceItem[]
   pending?: boolean
   persisted?: boolean | null
   durationMs?: number
   status?: string
-}>()
+}>(), { persisted: null })
 
-// null 表示用户尚未手动操作，允许自动展开/收起
+const timelineId = useId()
 const userExpanded = ref<boolean | null>(null)
+const expanded = computed(() => userExpanded.value ?? !!props.pending)
+const elapsedMs = ref(0)
 
-const expanded = computed(() => {
-  return userExpanded.value ?? !!props.pending
+// 历史轨迹按需挂载，之后保留用户展开的证据和滚动位置。
+const hasOpened = ref(expanded.value)
+watch(expanded, open => {
+  if (open) hasOpened.value = true
 })
 
-function toggle() {
-  userExpanded.value = !expanded.value
-}
-
-// 仅在真正开始生成时恢复自动展开；用户手动操作后，后续事件不会覆盖其选择
-watch(
-  () => props.pending,
-  (pending, previous) => {
-    if (pending && !previous) {
-      userExpanded.value = null
-    }
-  },
-)
-
-const completedCount = computed(() =>
-  props.events.filter((event) =>
-    ['completed', 'warning', 'failed', 'skipped']
-      .includes(event.status),
-  ).length,
-)
-
-const latestEvent = computed(() => {
-  const ordered = [...props.events]
-    .sort((a, b) => b.sequence - a.sequence)
-  return ordered.find((event) => event.status === 'running') || ordered[0]
-})
-
-const latestDetail = computed(() => {
-  const event = latestEvent.value
-  if (!event) return '正在准备分析...'
-  if (event.status === 'failed') {
-    return event.detail || '分析过程出现异常'
-  }
-  return event.detail || event.title
-})
-
-const headerLabel = computed(() => {
-  if (props.pending) return '正在思考'
-  if (props.status === 'failed') return '分析未完成'
-  if (props.status === 'interrupted') return '分析已中断'
-  if (props.status === 'warning') return '分析完成，存在提示'
-  return '思考过程'
-})
+// 实时从收到首个阶段开始计时，结束和历史回放使用服务端的实际耗时。
+watch(() => props.pending, (pending, _, onCleanup) => {
+  if (!pending) return
+  userExpanded.value = null
+  elapsedMs.value = 0
+  const start = performance.now()
+  const timer = window.setInterval(() => {
+    elapsedMs.value = performance.now() - start
+  }, 100)
+  onCleanup(() => window.clearInterval(timer))
+}, { immediate: true })
 
 const durationText = computed(() => {
-  if (
-    props.durationMs === undefined ||
-    props.durationMs === null
-  ) {
-    return ''
-  }
-  return `用时 ${(props.durationMs / 1000).toFixed(1)} 秒`
+  const ms = props.pending ? elapsedMs.value : props.durationMs
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return ''
+  return `用时 ${(ms / 1000).toFixed(1)} 秒`
 })
+
+const currentStep = computed(() => {
+  const events = [...props.events].sort((a, b) => b.sequence - a.sequence)
+  return (events.find(event => event.status === 'running') || events[0])?.title
+})
+
+const tone = computed(() => {
+  if (props.pending) return 'running'
+  if (props.status === 'failed' || props.status === 'interrupted') return props.status
+  if (props.events.some(event => event.status === 'running')) return 'interrupted'
+  if (props.status === 'warning' || props.events.some(event => event.status === 'warning')) return 'warning'
+  return 'completed'
+})
+
+const headerLabel = computed(() => ({
+  running: '正在思考',
+  failed: '分析未完成',
+  interrupted: '分析已中断',
+  warning: '思考过程 · 有提示',
+  completed: '思考过程',
+})[tone.value])
 </script>
 
 <style scoped>
 .reasoning-panel {
-  margin: 8px 0 12px;
-  width: 100%;
-  font-size: var(--text-13);
+  --icon-size: 18px;
+  --icon-gap: 10px;
+  margin-bottom: var(--space-4);
+  font-size: var(--text-14);
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.reasoning-panel:only-child {
+  margin-bottom: 0;
 }
 
 .reasoning-header {
   width: 100%;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: var(--icon-gap);
   padding: 5px 0;
   border: 0;
   background: transparent;
-  color: var(--ink-2);
-  cursor: pointer;
-  text-align: left;
   font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
-.header-left {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
+.brain-icon,
+.chevron {
+  flex: none;
+  width: var(--icon-size);
+  height: var(--icon-size);
 }
 
 .brain-icon {
-  width: 17px;
-  height: 17px;
-  display: flex;
-  flex-shrink: 0;
   color: var(--accent);
 }
 
-.brain-icon svg {
-  width: 100%;
-  height: 100%;
+.thinking {
+  animation: breathe 1.6s ease-in-out infinite;
 }
 
 .reasoning-label {
   font-weight: 500;
-}
-
-.event-count,
-.duration {
-  color: var(--ink-4);
-  font-size: var(--text-12);
-  font-weight: 400;
-}
-
-.streaming-indicator {
-  width: 7px;
-  height: 7px;
   flex-shrink: 0;
-  border-radius: 50%;
-  background: var(--accent);
-  animation: pulse 1.3s ease-in-out infinite;
 }
 
-.chevron {
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-  color: var(--ink-4);
-  transition: transform 0.2s ease;
+.warning,
+.interrupted,
+.persist-warning {
+  color: var(--warn);
 }
 
-.chevron svg {
-  width: 100%;
-  height: 100%;
+.failed {
+  color: var(--danger);
 }
 
-.chevron.open {
-  transform: rotate(180deg);
-}
-
-.collapsed-summary {
-  padding: 3px 0 4px 26px;
+.duration,
+.current-step {
+  font-size: var(--text-13);
   color: var(--ink-3);
-  font-size: var(--text-12);
-  line-height: 1.6;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.duration {
+  font-variant-numeric: tabular-nums;
+}
+
+.current-step {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chevron {
+  margin-left: auto;
+  color: var(--ink-4);
+  transition: transform 180ms ease, color 150ms ease;
+}
+
+.reasoning-header:hover .chevron,
+.reasoning-header:focus-visible .chevron {
+  color: var(--ink-2);
+}
+
+.reasoning-header[aria-expanded="true"] .chevron {
+  transform: rotate(180deg);
+}
+
+.timeline-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 200ms ease, opacity 160ms ease;
+}
+
+.timeline-fold.expanded {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.timeline-clip {
+  overflow: hidden;
+  min-height: 0;
+}
+
 .reasoning-content {
-  margin: 8px 0 8px 8px;
-  padding-left: 15px;
+  margin: 7px 0 0 calc(var(--icon-size) / 2 - 1px);
+  padding-left: calc(var(--icon-size) / 2 + var(--icon-gap) - 1px);
   border-left: 2px solid var(--line);
 }
 
 .persist-warning {
-  margin: 5px 0;
-  color: var(--warn);
-  font-size: var(--text-11);
+  margin-top: var(--space-1);
+  font-size: var(--text-12);
 }
 
-.reasoning-enter-active,
-.reasoning-leave-active {
-  transition: opacity 0.18s ease, transform 0.18s ease;
+@keyframes breathe {
+  50% { opacity: 0.48; }
 }
 
-.reasoning-enter-from,
-.reasoning-leave-to {
-  opacity: 0;
-  transform: translateY(-4px);
-}
+@media (max-width: 480px) {
+  .reasoning-panel {
+    --icon-gap: 9px;
+  }
 
-@keyframes pulse {
-  50% {
-    opacity: 0.35;
-    transform: scale(0.8);
+  .reasoning-header {
+    min-height: 36px;
+  }
+
+  .duration {
+    white-space: normal;
+    font-size: var(--text-12);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .streaming-indicator {
-    animation: none;
-  }
-
-  .reasoning-enter-active,
-  .reasoning-leave-active {
-    transition: none;
-  }
+  .thinking { animation: none; }
+  .timeline-fold, .chevron { transition: none; }
 }
 </style>

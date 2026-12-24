@@ -121,12 +121,12 @@ def _index_version_name() -> Optional[str]:
 # 检索置信度不足时的降级回答（不调用大模型，避免低分噪声污染答案）
 NO_MATCH_RESPONSE = (
     "抱歉，现有资料中未检索到足够相关的信息，无法可靠回答该问题。"
-    "请换一种问法，或提供具体的药品名称。"
+    "请核对药盒上的完整名称、剂型和规格，或提供说明书原文。"
 )
 
 # 引用校验未通过时追加的警示（STRICT_CITATION 开启时生效）
 CITATION_WARNING = (
-    "\n\n> ⚠️ 本回答的部分引用未能通过来源校验，内容已标注请谨慎采信，"
+    "\n\n⚠️ 本回答缺少可核验的引用或部分引用未通过来源校验，请谨慎采信，"
     "建议进一步向药师或医生核实。"
 )
 
@@ -156,11 +156,11 @@ _RAG_TEMPLATE_BASE = """你是一名专业、谨慎的社区药师。请严格�
 
 要求：
 1. 只依据【资料】作答，禁止编造；资料不足时明确说明「现有资料中未找到相关信息」。
-2. 全面整合【资料】中的所有来源（药品说明书、处方集、临床应用指南、本草纲目等），各来源平等对待，不分优先级、不偏重任何一本书。
-3. 若问题涉及疾病或症状的治疗，必须把【资料】中出现的**所有**推荐治疗药物完整列出，逐一给出：药名、适用情形、用法用量或注意事项；不得遗漏、不得只挑选其中几种。
+2. 只选择能直接回答本轮问题的证据，核对药品全名、剂型、规格和适用人群。不能用另一种剂型的剂量代替。多种剂型尚未明确时先询问药盒上的全名与规格。
+3. 按用户提问顺序逐项回答，缺证据的项目单独说明。症状咨询不要照抄检索药品清单，不把古籍作为现代用药依据。历史对话仅用于理解问题，不作为事实来源。
 4. 每个关键结论后必须标注引用编号，格式为英文方括号内单个数字，如 [1]；多条结论分别标注 [2] 等，编号对应【资料】条目序号。禁止使用 [n]、[1, 2, 3] 等其它格式。
-5. 涉及能否同服等相互作用问题时，结论需明确「能 / 不能 / 慎用」，并给出原因与安全建议。
-6. 回答分点、条理清晰，使用中文。
+5. 联用证据不足时明确无法判断，未查到记录不代表安全。
+6. 使用中文。以「## 结论」开头，用一两句直接回答。按需用「## 用法用量」「## 注意事项」等标题组织补充信息，避免重复结论。
 7. 只能引用【资料】中实际存在的编号，禁止编造说明书页码、章节或原文；证据不足时必须明确说明。
 
 【资料】
@@ -191,9 +191,9 @@ Action Input: 传给工具的输入
 Observation: 工具返回的结果
 （可重复 Thought / Action / Action Input / Observation 步骤）
 Thought: 我已经获得足够信息
-Final Answer: 面向用户的最终回答。Final Answer 中须包含明确结论（能/不能/慎用）、原因与安全建议，
-并综合全部查询到的资料来源（平等对待，不分优先级），把资料中所有可选的治疗/替代药物方案完整列出，
-在关键结论后标注引用编号 [n]（n 对应你观察到的资料条目编号）。
+Final Answer: 用中文以「## 结论」开头，先说明用户询问的药物组合能否联用，再按需分段说明依据与注意事项。
+优先逐对核查相互作用数据库，区分明确风险与资料不足。无记录不能推断安全，不列无关药物或未经证实的替代方案。
+每条关键结论后紧跟对应工具返回的真实引用编号，例如 [1]，不可使用对话历史作为证据。
 
 用户上传的资料：
 {attachment_context}
@@ -207,8 +207,8 @@ Question: {input}
 
 # 「A 和 B 能不能一起 X」类问法：动词覆盖 吃/喝/服用/联用/合用 等口语与书面表达
 INTERACTION_RE = re.compile(
-    r"(和|与|跟|同).{0,12}(一起|同时|同服|同用|同吃)?.{0,4}"
-    r"(吃|喝|服用|饮用|联用|合用|用药|使用|服|用)")
+    r"一起(?:吃|喝|服|用)|同时(?:吃|喝|服|用)|同服|同吃|同用|联用|合用|相互作用|"
+    r"(?:和|与|跟).{0,12}(?:能|可以|能否)(?:吃|喝|服用|使用|用)")
 
 
 # ---------------------------------------------------------------
@@ -220,14 +220,17 @@ def classify_interaction(question: str, history: Optional[List[dict]] = None):
     drugs 按成分去重（同一种药的多个剂型只算一味），否则「布洛芬片 + 布洛芬缓释胶囊」
     会被误判成两药相互作用；返回全部识别到的成分供后续两两匹配。
     """
-    text = question
-    if history:
-        last = [h for h in history if h.get("role") == "user"]
-        if last:
-            text = last[-1]["content"] + " " + question
+    if not INTERACTION_RE.search(question):
+        return False, []
     db = get_interaction_db()
-    drugs = distinct_drugs(db.find_drugs(text))
-    if len(drugs) >= 2 and INTERACTION_RE.search(text):
+    drugs = distinct_drugs(db.find_drugs(question))
+    if len(drugs) < 2 and history and re.search(
+            r"一起|同服|同吃|同用|同时|合用|联用|它们|这两|(?:和|与|跟).+相互作用", question):
+        last = next((h["content"] for h in reversed(history) if h.get("role") == "user"), "")
+        previous = distinct_drugs(db.find_drugs(last))
+        if (not drugs and len(previous) >= 2) or (len(drugs) == len(previous) == 1):
+            drugs = distinct_drugs(previous + drugs)
+    if len(drugs) >= 2:
         return True, drugs
     return False, []
 
@@ -394,8 +397,8 @@ async def _rag_stream(question, history, kb, docs, recorder=None,
     yield recorder.emit(
         "verification",
         COMPLETED if citation["ok"] else WARNING,
-        "引用来源校验通过。" if citation["ok"]
-        else "部分引用未通过来源校验，需要谨慎采信。",
+        ("引用来源校验通过。" if citation["cited"] else "本次回答没有可核验的引用。")
+        if citation["ok"] else "回答缺少引用或部分引用未通过来源校验。",
         event_type=EVENT_VERIFICATION,
         payload=_citation_payload(citation),
     )
@@ -483,8 +486,8 @@ def _tool_lookup(query: str, ledger: Optional["_AgentEvidenceLedger"] = None) ->
         # 药名都识别对了，但库里没有这一对 -> 结论不确定，明确说「暂无数据」
         return NO_INTERACTION_DATA
 
-    parts = []
-    for i, r in enumerate(hits[:2], 1):
+    parts = ["以下为按成分匹配的数据库记录。列出的剂型可能与提问不同，不能据此确认具体剂型或用量。"]
+    for i, r in enumerate(hits, 1):
         number = ledger.add(_interaction_evidence(r)) if ledger is not None else i
         parts.append(
             f"[{number}] {r['drug_a']} 与 {r['drug_b']}：风险等级={r['risk_level']}（{risk_text(r['risk_level'])}）。"
@@ -805,8 +808,8 @@ async def _agent_stream(question, history, kb, docs, recorder=None,
     yield recorder.emit(
         "verification",
         COMPLETED if citation["ok"] else WARNING,
-        "引用来源校验通过。" if citation["ok"]
-        else "部分引用未通过来源校验。",
+        ("引用来源校验通过。" if citation["cited"] else "本次回答没有可核验的引用。")
+        if citation["ok"] else "回答缺少引用或部分引用未通过来源校验。",
         event_type=EVENT_VERIFICATION,
         payload=_citation_payload(citation),
     )
@@ -951,6 +954,32 @@ async def _guard_stream(inner: AsyncGenerator[dict, None]) -> AsyncGenerator[dic
            "answer": checked}
 
 
+def _has_label_subject(question, history) -> bool:
+    """联用表未识别的全名或明确追问，仍可能在当前说明书索引中唯一定位。"""
+    try:
+        catalog = get_knowledge_base().catalog
+        resolved = catalog.resolve(question, history)
+        return bool(catalog.match(resolved))
+    except Exception:
+        logger.warning("无法核对说明书名称，保留外观反查拦截", exc_info=True)
+        return False
+
+
+def _retrieve_for_answer(kb, question, history, k, is_interaction, has_attachment):
+    """在同一工作线程解析上下文、选取证据并检查置信度。"""
+    catalog = getattr(kb, "catalog", None)
+    if catalog and not has_attachment and not is_interaction:
+        question = catalog.resolve(question, history)
+        clarification = catalog.dosage_clarification(question)
+        if clarification:
+            return question, [], clarification
+    docs = kb.search(question, k)
+    if docs and not is_interaction and not has_attachment and MIN_RELEVANCE > 0:
+        if kb.top_relevance(question) < MIN_RELEVANCE:
+            return question, [], ""
+    return question, docs, ""
+
+
 async def _answer_stream_inner(question: str,
                                history: Optional[List[dict]] = None,
                                *, online: Optional[bool] = None,
@@ -1014,7 +1043,8 @@ async def _answer_stream_inner(question: str,
     # 绝不能猜——猜错的后果可能是致命的。直接短路返回引导语。
     # 本轮带附件时跳过外观反查：用户可能上传说明书/药盒照片后说「这个药」，
     # 附件内容会进入模型上下文，不应被无药名拦截挡掉。
-    if not attachment_context and looks_like_appearance_query(question):
+    if (not attachment_context and looks_like_appearance_query(question)
+            and not await asyncio.to_thread(_has_label_subject, question, history)):
         logger.warning("外观反查拦截（无明确药名）: %s", question[:60])
         yield recorder.emit(
             "safety", WARNING,
@@ -1042,7 +1072,9 @@ async def _answer_stream_inner(question: str,
         kb = await asyncio.to_thread(get_knowledge_base)
         # 快速模式只降低一般问题的检索深度；急症、DDI、证据与引用校验不受影响。
         retrieval_k = min(3, TOP_K) if mode == "quick" else TOP_K
-        docs = await asyncio.to_thread(kb.search, question, retrieval_k)
+        question, docs, clarification = await asyncio.to_thread(
+            _retrieve_for_answer, kb, question, history, retrieval_k, is_interaction,
+            bool(attachment_context))
         hits = []
         if is_interaction:
             # drugs 已按成分去重且含类别泛称展开结果，直接两两匹配即可
@@ -1085,21 +1117,16 @@ async def _answer_stream_inner(question: str,
                  "interaction_hits": len(hits)},
     )
 
-    # 置信度门控：在线模式且非相互作用问题时，若 top-1 相关度低于阈值，
-    # 直接降级为「未找到相关资料」，不把低分噪声喂给大模型（减少幻觉）。
-    # 放在检索阶段事件之后，保证推理面板阶段状态完整、不会停滞。
-    # 带附件时跳过门控：证据来自用户上传资料，不应因知识库相关度低而拒答。
-    if use_online and not is_interaction and not attachment_context \
-            and MIN_RELEVANCE > 0 \
-            and await asyncio.to_thread(kb.top_relevance, question) < MIN_RELEVANCE:
-        logger.warning("检索置信度不足，降级回答: %s", question[:60])
-        answer = NO_MATCH_RESPONSE + DISCLAIMER
+    # 在线和离线共享证据门槛。附件和联用专库有独立的证据来源。
+    if not is_interaction and not attachment_context and not docs:
+        response_mode = "online" if use_online else "offline"
+        answer = (clarification or NO_MATCH_RESPONSE) + DISCLAIMER
         yield recorder.update(
             retrieval_ev["id"], status=WARNING,
-            detail="相关度低于设定阈值，无法获得足够可靠的资料。",
+            detail="待确认具体药品剂型和规格。" if clarification else "未找到足以支持本次回答的资料。",
             payload={"evidence_count": len(docs), "insufficient_evidence": True},
         )
-        yield {"type": "start", "path": "rag", "mode": "online",
+        yield {"type": "start", "path": "rag", "mode": response_mode,
                "interaction": False, "no_match": True}
         async for ev in _yield_tokens(answer):
             yield ev
@@ -1114,7 +1141,7 @@ async def _answer_stream_inner(question: str,
                "citation": {"ok": True, "cited": []},
                "message_id": recorder.message_id}
         yield {"type": "done", "answer": answer, "sources": [], "citations": [],
-               "path": "rag", "mode": "online", "no_match": True,
+               "path": "rag", "mode": response_mode, "no_match": True,
                "citation": {"ok": True, "cited": []}}
         return
 

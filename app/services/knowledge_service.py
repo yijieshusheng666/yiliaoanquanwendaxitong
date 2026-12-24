@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from app.core.ingestion import document_id_for_drug
 from app.core.retrieval import get_knowledge_base
 from app.db.connection import get_connection
 
@@ -21,13 +22,17 @@ def search_documents(query: str, limit: int = 10) -> List[dict]:
         return []
     limit = max(1, min(limit, 30))
     kb = get_knowledge_base()
-    docs = kb.search(query, limit)
+    docs = kb.search(query, limit, browse=True)
     results: List[dict] = []
     for doc in docs:
         metadata = getattr(doc, "metadata", {}) or {}
         source = metadata.get("source") or metadata.get("drug") or ""
         section = metadata.get("section") or ""
         content = metadata.get("text") or getattr(doc, "page_content", "")
+        # 旧向量索引只有药品名，按入库时相同的完整名称规则定位原文。
+        document_id = metadata.get("document_id")
+        if not document_id and metadata.get("drug"):
+            document_id = document_id_for_drug(metadata["drug"])
         results.append({
             "id": metadata.get("chunk_id") or _stable_chunk_id(source, section, content),
             "title": metadata.get("drug") or source or "说明书分块",
@@ -35,8 +40,9 @@ def search_documents(query: str, limit: int = 10) -> List[dict]:
             "content": content,
             "score": metadata.get("score"),
             "source": source,
-            "document_id": metadata.get("document_id"),
+            "document_id": document_id,
             "document_version_id": metadata.get("document_version_id"),
+            "source_hash": metadata.get("source_hash"),
             "page_number": metadata.get("page_number"),
             "start_offset": metadata.get("start_offset"),
             "end_offset": metadata.get("end_offset"),

@@ -66,8 +66,8 @@ else:
 COLLECTION_NAME = "drug_instructions"
 TOP_K = int(os.getenv("TOP_K", "12"))
 # 检索置信度门控：top-1 相关度低于该阈值时判定"未命中"，拒绝用低分噪声作答。
-# 设为 0 关闭门控。bge 归一化后相关度落在 [0,1]，真实命中通常 >0.35。
-MIN_RELEVANCE = float(os.getenv("MIN_RELEVANCE", "0.35"))
+# 设为 0 关闭门控。改用真实余弦后，原默认门槛 0.35 等价于约 0.43。
+MIN_RELEVANCE = float(os.getenv("MIN_RELEVANCE", "0.43"))
 # 引用合法性校验：开启时回答的 [n] 引用必须锚定到来源药名且不越界；失败时降级提示。
 STRICT_CITATION = os.getenv("STRICT_CITATION", "1") == "1"
 # 分块：单个分块最大字符数，超长章节按句切分

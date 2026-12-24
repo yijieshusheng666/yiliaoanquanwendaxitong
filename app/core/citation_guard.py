@@ -173,7 +173,10 @@ def validate_citations(answer: str, sources: List[dict]) -> Dict:
     unsupported = sorted(set(unsupported))
 
     sources_empty = bool(cited) and n_sources == 0
-    ok = (not out_of_range and not missing_anchor and not sources_empty
+    missing_citation = bool(n_sources) and not cited
+    if missing_citation:
+        warnings.append("检索到了来源，但回答未标注可核验的引用编号")
+    ok = (not missing_citation and not out_of_range and not missing_anchor and not sources_empty
           and not unsupported)
     return {
         "ok": ok,

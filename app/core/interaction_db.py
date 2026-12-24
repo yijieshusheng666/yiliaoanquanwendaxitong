@@ -91,7 +91,7 @@ class InteractionDB:
         for sname, names in self._short_index.items():
             if sname in text and sname not in hit_names:
                 hit_names.update(names)
-        ordered = sorted(hit_names, key=lambda n: -len(n))
+        ordered = sorted(hit_names, key=lambda n: (n not in text, -len(n), n))
 
         alias_hits: List[str] = []
         known = set(self._names)
@@ -117,7 +117,7 @@ class InteractionDB:
                     if key not in seen:
                         seen.add(key)
                         out.append(r)
-        return out
+        return sorted(out, key=lambda hit: {"高": 0, "中": 1}.get(hit["risk_level"], 2))
 
 
 _db: InteractionDB | None = None
@@ -133,4 +133,4 @@ def get_interaction_db() -> InteractionDB:
 def risk_text(level: str) -> str:
     return {"高": "高风险（禁止或强烈不建议合用）",
             "中": "中风险（慎用，需医生评估）",
-            "低": "低风险（一般安全，注意观察）"}.get(level, "未知风险")
+            "低": "低风险（仍需核对具体用药情况）"}.get(level, "未知风险")

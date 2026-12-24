@@ -3,6 +3,7 @@ import { motion } from 'motion-v'
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
+import ActionConfirmDialog from '@/components/ActionConfirmDialog.vue'
 import { listFavorites, removeFavorite, type FavoriteItem } from '@/api/product'
 
 const router = useRouter()
@@ -38,12 +39,28 @@ async function load() {
   }
 }
 
-async function remove(item: FavoriteItem) {
+const pendingItem = ref<FavoriteItem | null>(null)
+const removing = ref(false)
+const removeError = ref('')
+
+function askRemove(item: FavoriteItem) {
+  removeError.value = ''
+  pendingItem.value = item
+}
+
+async function remove() {
+  const item = pendingItem.value
+  if (!item || removing.value) return
+  removing.value = true
+  removeError.value = ''
   try {
     await removeFavorite(item.message_id)
     items.value = items.value.filter((row) => row.message_id !== item.message_id)
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : '删除收藏失败'
+    pendingItem.value = null
+  } catch {
+    removeError.value = '取消收藏失败，请重试。'
+  } finally {
+    removing.value = false
   }
 }
 
@@ -109,14 +126,24 @@ onMounted(load)
         <button
           type="button"
           class="row-del"
-          :aria-label="`删除收藏：${item.title || '用药咨询'}`"
-          @click="remove(item)"
+          :aria-label="`取消收藏：${item.title || '用药咨询'}`"
+          aria-haspopup="dialog"
+          @click="askRemove(item)"
         >
-          删除
+          取消收藏
         </button>
       </li>
     </ul>
   </motion.div>
+  <ActionConfirmDialog
+    v-if="pendingItem"
+    action="unfavorite"
+    :subject="pendingItem.content.replace(/^[#*\s]+/, '').slice(0, 140) || pendingItem.title"
+    :busy="removing"
+    :error="removeError"
+    @cancel="pendingItem = null"
+    @confirm="remove"
+  />
 </template>
 
 <style scoped>

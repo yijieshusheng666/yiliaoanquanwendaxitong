@@ -29,14 +29,12 @@
 import type { DualForm, DualForms, FormBlock, Source } from '@/types'
 
 /** 风险词 -> 展示文案。顺序有意为之：先匹配更具体的说法。 */
-const RISK_WORDS: Array<[string, string]> = [
-  ['禁忌', '存在禁忌风险'],
-  ['严重', '存在严重风险'],
-  ['中度', '中度风险'],
-  ['暂无数据', '暂无数据（不等于安全）'],
-  ['未检索到', '未检索到权威依据'],
-  ['高风险', '高风险'],
-  ['低风险', '低风险'],
+const RISK_WORDS: Array<[RegExp, string]> = [
+  [/(?<!提)(?<!增)(?<!非)高风险|风险等级[：:=]\s*高/, '高风险'],
+  [/中度?风险|风险等级[：:=]\s*中/, '中度风险'],
+  [/(?<!降)(?<!非)低风险|风险等级[：:=]\s*低/, '低风险'],
+  [/者禁用|禁止合用|(?<!不)存在禁忌/, '存在禁忌风险'],
+  [/暂无数据|未检索到.*相互作用/, '暂无数据（不等于安全）'],
 ]
 
 /** 出现这些词说明必须提示就医 —— 需求要求通俗模式强制展示就医指征 */
@@ -48,7 +46,7 @@ const SEEK_DOCTOR_HINTS = [
 
 function extractRisk(text: string): string {
   for (const [word, label] of RISK_WORDS) {
-    if (text.includes(word)) return label
+    if (word.test(text)) return label
   }
   return ''
 }
@@ -67,7 +65,7 @@ export function splitSections(text: string): Array<{ title: string; body: string
   // ① 二/三级标题。`(?!#)` 防止把 `####` 的前三个 # 吃掉，
   //    否则四级子标题会顶替三级标题、抢走上一级正文。
   const heads = [...src.matchAll(/^#{2,3}(?!#)\s*(.+?)\s*$/gm)]
-  if (heads.length >= 2) return splitBy(heads, (m) => m[1])
+  if (heads.length) return splitBy(heads, (m) => m[1])
 
   // ② 编号列表（要求加粗内容独占一行，避免匹配行内强调）
   const nums = [...src.matchAll(/^[ \t]*\d{1,2}[.、]\s*\*\*(.+?)\*\*\s*$/gm)]
@@ -93,7 +91,7 @@ function splitBy(
   const first = marks[0]
   if (first.index !== undefined && first.index > 0) {
     const headText = src.slice(0, first.index).trim()
-    if (headText.length > 12) out.push({ title: '概述', body: headText })
+    if (headText) out.push({ title: '概述', body: headText })
   }
   for (let i = 0; i < marks.length; i++) {
     const m = marks[i]
@@ -118,13 +116,6 @@ function clip(text: string, limit = 100): string {
   if (m && m[1].length <= limit) return m[1].trim()
   if (t.length <= limit) return t
   return t.slice(0, limit).replace(/[，,、;；]$/, '') + '…'
-}
-
-function pick(sections: Array<{ title: string; body: string }>, keys: string[]): string {
-  for (const s of sections) {
-    if (keys.some((k) => s.title.includes(k))) return s.body
-  }
-  return ''
 }
 
 /** 风险等级 -> 色彩语义（前端用于上色） */
@@ -154,66 +145,29 @@ export function renderDualForm(
   const needDoctor = SEEK_DOCTOR_HINTS.some((h) => text.includes(h))
   const srcs = sources || []
 
-  // ---------------- 专业模式 ----------------
-  // 信息密度优先：保留全部段落与引用编号，医生需要能核对原文。
-  const PRO_ORDER = [
-    '结论', '相互作用', '风险', '禁忌', '用法', '剂量',
-    '特殊人群', '注意', '不良反应', '适应症', '概述',
-  ]
-  const used = new Set<string>()
-  const proBlocks: FormBlock[] = []
-  for (const key of PRO_ORDER) {
-    const s = sections.find((x) => x.title.includes(key) && !used.has(x.title))
-    if (!s) continue
-    used.add(s.title)
-    proBlocks.push({
-      title: s.title,
-      text: s.title === '概述' ? s.body : `【${s.title}】${s.body}`,
-    })
-  }
-  for (const s of sections) {
-    if (used.has(s.title)) continue
-    used.add(s.title)
-    proBlocks.push({
-      title: s.title,
-      text: s.title === '概述' ? s.body : `【${s.title}】${s.body}`,
-    })
-  }
-
-  const proConclusion = pick(sections, ['结论'])
-  // headline 兜底必须与后端一致：先找「结论」段，再找开头的概述段，
-  // 都没有就直接取整篇答案的开头一句。
-  // 早先这里 fallback 到 sections[0].body，会和后端不一致——
-  // 当答案开头是一句很短的引子（恰好 <=12 字不会单独成段）时，
-  // 前端会拿第一段正文当结论，后端却拿整篇开头，同一条消息两种样子。
-  const proFallback = pick(sections, ['概述']) || text
+  // 与后端同序。只把明确的结论提到开头，补充信息交由卡片按需展开。
+  const lead = sections.find((s) => s.title.includes('结论')) ?? sections[0]
+  const hasConclusion = lead?.title.includes('结论')
+  const core = lead && !hasConclusion && lead.title !== '概述'
+    ? `【${lead.title}】${lead.body}`
+    : lead?.body ?? ''
+  const ordered = lead ? [lead, ...sections.filter((s) => s !== lead)] : []
   const pro: DualForm = {
     audience: 'pro',
     label: '专业模式',
-    headline: proConclusion
-      ? `【结论】${clip(proConclusion)}`
-      : clip(proFallback),
+    headline: (hasConclusion ? '【结论】' : '') + clip(core),
     risk_level: risk,
-    blocks: proBlocks,
+    blocks: ordered.map(({ title, body }) => ({
+      title,
+      text: title === '概述' ? body : `【${title}】${body}`,
+    })),
     citation: srcs,
     need_doctor: needDoctor,
   }
 
-  // ---------------- 通俗模式 ----------------
-  // 结论优先，并强制展示就医指征（需求硬要求，无论是否命中关键词）。
-  // 关键词表必须与后端 `_pick(sections, ['相互作用','禁忌','结论','body'])` 一致。
-  // 找不到结构化段落时，两边都用「答案开头一句」兜底——
-  // 否则通俗模式会只剩一条就医提示，用户根本看不到答案。
-  const core = pick(sections, ['相互作用', '禁忌', '结论', '概述']) || clip(text, 160)
-  const layBlocks: FormBlock[] = []
-  if (core) layBlocks.push({ title: '结论', text: core })
-
-  const contra = pick(sections, ['禁忌', '注意'])
-  if (contra) layBlocks.push({ title: '注意事项', text: contra })
-
-  const special = pick(sections, ['特殊人群', '妊娠', '哺乳'])
-  if (special) layBlocks.push({ title: '特殊人群提醒', text: special })
-
+  const layBlocks: FormBlock[] = ordered.map((s) =>
+    s === lead ? { title: '结论', text: core } : { title: s.title, text: s.body },
+  )
   layBlocks.push(
     needDoctor
       ? {

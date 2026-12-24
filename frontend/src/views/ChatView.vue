@@ -529,15 +529,22 @@ function chooseAudience(v: 'pro' | 'lay') {
   if (v === 'lay') closeEvidencePanel()
 }
 
+// 服务端统一追加的声明独立展示，避免被编入最后一个折叠章节。
+const disclaimerPattern = /\n+---\s*\n\*(免责声明：[^\n]+)\*\s*$/
+
+function answerForms(msg: ChatMessage) {
+  return renderDualForm(msg.content.replace(disclaimerPattern, ''), msg.sources || [])
+}
+
 async function ensureForms(msg: ChatMessage) {
   if (msg.forms || !msg.content || msg.role !== 'assistant') return
-  msg.forms = renderDualForm(msg.content, msg.sources || [])
+  msg.forms = answerForms(msg)
 }
 
 function ensureFormsBatch(list: ChatMessage[]) {
   for (const m of list) {
     if (m.role === 'assistant' && m.content && !m.forms) {
-      m.forms = renderDualForm(m.content, m.sources || [])
+      m.forms = answerForms(m)
     }
   }
 }
@@ -591,36 +598,33 @@ function formOf(m: ChatMessage) {
   return m.forms ? m.forms[audience.value] : null
 }
 
-/** 结论正文：优先取「结论」段落全文，去掉【结论】前缀 */
+function displayText(text: string) {
+  const plain = text.replace(/\*\*(.+?)\*\*/g, '$1').replace(/^#{1,6}\s+/gm, '')
+  return audience.value === 'lay' ? plain.replace(/[ \t]*\[\d+(?:[,， ]+\d+)*\]/g, '') : plain
+}
+
+// 首段已经按结论优先排好序。展示全文，避免摘要截断条件或引用。
 function conclusionOf(f: { blocks: Array<{ title: string; text: string }>; headline: string }) {
-  const b = f.blocks.find((x) => x.title === '结论')
-  return (b?.text || f.headline || '').replace(/^【结论】/, '')
+  const first = f.blocks[0]
+  return displayText(first?.text || f.headline || '').replace(/^【[^】]*结论[^】]*】/, '')
 }
 
-/** 结论之外的说明段落（不含就医提示） */
 function noteBlocksOf(f: { blocks: Array<{ title: string; text: string }> }) {
-  return f.blocks.filter((b) => b.title !== '结论' && !/就医/.test(b.title))
+  const end = audience.value === 'lay' ? -1 : undefined
+  return f.blocks.slice(1, end).map(({ title, text }) => ({
+    title,
+    text: displayText(text.startsWith(`【${title}】`) ? text.slice(title.length + 2) : text),
+  }))
 }
 
-/** 就医指征 */
+/** 只单独展示系统追加的就医提示，保留原文中的所有就医章节与引用。 */
 function warningOf(f: { blocks: Array<{ title: string; text: string }> }) {
-  return f.blocks.find((b) => /就医/.test(b.title))?.text || ''
+  return audience.value === 'lay' ? f.blocks.at(-1)?.text : ''
 }
 
 /** 说明书出处：仅专业模式展示；快速模式只保留结论与安全提示 */
 function sourcesOf(m: ChatMessage) {
   return audience.value === 'pro' ? (m.sources || []) : []
-}
-
-async function copyForDoctor(msg: ChatMessage) {
-  const note = msg.forms?.lay?.doctor_note
-  if (!note) return
-  try {
-    await navigator.clipboard.writeText(note)
-    ElMessage.success('已复制给医生看的摘要')
-  } catch {
-    ElMessage.warning('复制失败，请手动选择文本')
-  }
 }
 
 async function rate(msg: ChatMessage, rating: number) {
@@ -726,18 +730,6 @@ async function favoriteAnswer(msg: ChatMessage) {
               </div>
 
               <div v-else class="row ai">
-                <div class="gutter">
-                  <button
-                    v-if="m.forms && m.forms.lay.doctor_note && !m.pending"
-                    class="gutter-btn"
-                    title="复制给医生看的摘要"
-                    aria-label="复制给医生看的摘要"
-                    @click="copyForDoctor(m)"
-                  >
-                    <AppIcon name="document" :size="16" />
-                  </button>
-                </div>
-
                 <article class="answer-card" :class="{ 'is-error': m.error, 'is-emergency': m.emergency }">
                   <!-- 推理过程：实时展示 / 历史回放（事件 + 工具调用 + 证据快照） -->
                   <ReasoningPanel
@@ -769,7 +761,7 @@ async function favoriteAnswer(msg: ChatMessage) {
                         <span class="dot dot--grey" aria-hidden="true"></span>{{ audience === 'lay' ? '快速' : '专业' }}
                       </span>
                       <span
-                        v-if="audience === 'pro' && m.citationComplete && m.citation && (m.sources?.length || m.citations?.length)"
+                        v-if="audience === 'pro' && m.citationComplete && m.citation && (m.citation.cited?.length || !m.citation.ok)"
                         class="chip"
                         :class="m.citation.ok ? 'chip--ok' : 'chip--risk'"
                         :title="m.citation.ok ? '回答中的引用已通过来源校验' : '部分引用未通过来源校验，请点击引用核对原文'"
@@ -874,6 +866,9 @@ async function favoriteAnswer(msg: ChatMessage) {
                         <p><strong>就医指征：</strong>{{ warningOf(formOf(m)!) }}</p>
                       </div>
 
+                      <p v-if="disclaimerPattern.test(m.content)" class="answer-disclaimer">
+                        {{ m.content.match(disclaimerPattern)?.[1] }}
+                      </p>
                       <p v-if="m.safetyBlock" class="seek-doctor">{{ m.safetyBlock }}</p>
 
                       <p v-if="audience === 'pro' && m.citation && !m.citation.ok" class="citation-warning">
@@ -1664,35 +1659,6 @@ async function favoriteAnswer(msg: ChatMessage) {
   word-break: break-word;
 }
 
-.row.ai {
-  display: grid;
-  grid-template-columns: var(--size-32) minmax(0, 1fr);
-  gap: var(--space-2);
-  align-items: start;
-}
-
-.gutter {
-  padding-top: 1px;
-}
-
-.gutter-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: var(--size-32);
-  height: var(--size-32);
-  padding: 0;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-8);
-  background: var(--surface);
-  cursor: pointer;
-  transition: border-color var(--duration-2) var(--ease-out);
-}
-
-.gutter-btn:hover {
-  border-color: var(--line-strong);
-}
-
 .answer-card {
   background: var(--surface-glass-strong);
   border: 1px solid var(--line-glass);
@@ -1921,6 +1887,13 @@ async function favoriteAnswer(msg: ChatMessage) {
 
 .seek-doctor strong {
   font-weight: 600;
+}
+
+.answer-disclaimer {
+  margin: 12px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary, #666);
 }
 
 .card-body .citation-warning {
@@ -2535,14 +2508,6 @@ async function favoriteAnswer(msg: ChatMessage) {
 
   .bubble {
     max-width: 86%;
-  }
-
-  .row.ai {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .gutter {
-    display: none;
   }
 
   .answer-card {

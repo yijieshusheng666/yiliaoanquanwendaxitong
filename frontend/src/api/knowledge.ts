@@ -8,6 +8,7 @@ export interface KnowledgeResult {
   score?: number | null
   source?: string
   document_id?: string | null
+  source_hash?: string | null
   document_version_id?: string | null
   page_number?: number | null
 }

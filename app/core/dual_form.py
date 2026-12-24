@@ -39,15 +39,11 @@ AUDIENCE_LABEL = {
 # 一、结论前置：把最该先看到的一句话提到首行
 # ============================================================
 _RISK_WORDS = {
-    "禁忌": "存在禁忌风险",
-    "严重": "存在严重风险",
-    "高": "高风险",
-    "中度": "中度风险",
-    "中": "中度风险",
-    "低": "低风险",
-    "无相互作用": "未检索到相互作用数据（不等于安全）",
-    "暂无数据": "暂无数据（不等于安全）",
-    "未检索到": "未检索到权威依据",
+    r"(?<!提)(?<!增)(?<!非)高风险|风险等级[：:=]\s*高": "高风险",
+    r"中度?风险|风险等级[：:=]\s*中": "中度风险",
+    r"(?<!降)(?<!非)低风险|风险等级[：:=]\s*低": "低风险",
+    r"者禁用|禁止合用|(?<!不)存在禁忌": "存在禁忌风险",
+    r"暂无数据|未检索到.*相互作用": "暂无数据（不等于安全）",
 }
 
 # 出现这些词时，通俗模式必须提示就医（需求：通俗模式强制展示就医指征）
@@ -61,7 +57,7 @@ _SEEK_DOCTOR_HINTS = [
 def _extract_risk(text: str) -> str:
     """从答案里抽取风险等级表述；找不到返回空串。"""
     for word, label in _RISK_WORDS.items():
-        if word in text:
+        if next(re.finditer(word, text), None):
             return label
     return ""
 
@@ -92,7 +88,7 @@ def _split_sections(text: str) -> Dict[str, str]:
     # 导致四级子标题被当成三级标题，把上一级标题的正文整段抢走
     # （实测：`### 二、分类处理` + `#### 1. 某类` 会让「二、」的正文丢失）。
     heads = list(re.finditer(r"^#{2,3}(?!#)\s*(.+?)\s*$", text, re.M))
-    if len(heads) >= 2:
+    if heads:
         return _split_by_marks(text, heads, lambda m: m.group(1))
 
     # ---------- ② 编号列表（1. **xxx**）----------
@@ -119,8 +115,7 @@ def _split_by_marks(text: str, marks: list, title_of) -> Dict[str, str]:
     out: Dict[str, str] = {}
     if marks[0].start() > 0:
         head_text = text[: marks[0].start()].strip()
-        # 只保留有实质内容的前言，避免一句「根据资料…」单独成段
-        if len(head_text) > 12:
+        if head_text:
             out["body"] = head_text
     for i, m in enumerate(marks):
         end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
@@ -134,14 +129,6 @@ def _split_by_marks(text: str, marks: list, title_of) -> Dict[str, str]:
         else:
             out[title] = body
     return {k: v for k, v in out.items() if v}
-
-
-def _pick(sections: Dict[str, str], keywords: List[str]) -> str:
-    """按关键词从小标题里取段落。"""
-    for k, v in sections.items():
-        if any(kw in k for kw in keywords):
-            return v
-    return ""
 
 
 def _needs_doctor(text: str) -> bool:
@@ -197,62 +184,28 @@ def render_dual_form(answer: str,
     need_doctor = _needs_doctor(answer)
     srcs = sources or []
 
-    # ---------------- 专业模式 ----------------
-    # 信息密度优先：按「结论 / 相互作用 / 禁忌 / 用法 / 注意」的顺序平铺，
-    # 保留全部引用编号，便于医生核对原文。
-    pro_order = ["结论", "相互作用", "风险", "禁忌", "用法", "剂量",
-                 "特殊人群", "注意", "不良反应", "适应症", "body"]
-    pro_blocks = []
-    seen = set()
-    for key in pro_order:
-        if key in sections and key not in seen:
-            seen.add(key)
-            pro_blocks.append({
-                "title": key if key != "body" else "概述",
-                "text": sections[key],
-            })
-    # 原文里未被归类的小标题也保留，避免信息丢失
-    for k, v in sections.items():
-        if k not in seen:
-            seen.add(k)
-            pro_blocks.append({"title": k, "text": v})
+    # 结论优先，其余按原文顺序保留。无明确结论时，保留第一段的主题。
+    lead = next((key for key in sections if "结论" in key), next(iter(sections), ""))
+    core = sections.get(lead, "")
+    if lead and "结论" not in lead and lead != "body":
+        core = f"【{lead}】{core}"
+    pro_blocks, lay_blocks = [], []
+    for key in ([lead] if lead else []) + [key for key in sections if key != lead]:
+        title = "概述" if key == "body" else key
+        body = sections[key]
+        pro_blocks.append({"title": title, "text": body if key == "body" else f"【{title}】{body}"})
+        lay_blocks.append({"title": "结论" if key == lead else title,
+                           "text": core if key == lead else body})
 
     pro = {
         "audience": AUDIENCE_PRO,
         "label": AUDIENCE_LABEL[AUDIENCE_PRO],
-        # 首行结论：取「结论」段原文，并保留其标题维度，
-        # 这样医生一眼能确认这是结论而非其他内容（标题也进 headline）。
-        "headline": (f"【结论】{_clip(_pick(sections, ['结论']))}" if _pick(sections, ["结论"])
-                     else _clip(sections.get("body", "") or answer)),
+        "headline": ("【结论】" if "结论" in lead else "") + _clip(core),
         "risk_level": risk,
-        # 段落文本里带上标题，专业模式下读者能明确每段在讲什么
-        "blocks": [
-            {"title": b["title"],
-             "text": b["text"] if b["title"] == "概述"
-                     else f"【{b['title']}】{b['text']}"}
-            for b in pro_blocks
-        ],
+        "blocks": pro_blocks,
         "citation": srcs,
         "need_doctor": need_doctor,
     }
-
-    # ---------------- 通俗模式 ----------------
-    # 结论优先：能不能一起吃放首行；随后风险等级、通俗解释、何时必须就医。
-    core = _pick(sections, ["相互作用", "禁忌", "结论", "body"])
-    if not core:
-        # 兜底：答案没有任何可识别的小标题时，用开头一句当结论。
-        # 否则通俗模式会只剩一条「什么情况下必须就医」，
-        # 用户看不到答案本身——这在医疗场景里比排版难看严重得多。
-        core = _clip(answer, 160)
-    lay_blocks = []
-    if core:
-        lay_blocks.append({"title": "结论", "text": core})
-    contra = _pick(sections, ["禁忌", "注意"])
-    if contra:
-        lay_blocks.append({"title": "注意事项", "text": contra})
-    special = _pick(sections, ["特殊人群", "妊娠", "哺乳"])
-    if special:
-        lay_blocks.append({"title": "特殊人群提醒", "text": special})
 
     # 何时必须就医 —— 需求明确要求通俗模式强制展示
     if need_doctor:

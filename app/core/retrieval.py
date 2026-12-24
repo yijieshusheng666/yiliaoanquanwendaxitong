@@ -14,6 +14,9 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import defaultdict
+from functools import cached_property
+from itertools import zip_longest
 from pathlib import Path
 from typing import List, Optional
 
@@ -26,6 +29,8 @@ from app.config import (BASE_DIR, CHROMA_DIR, COLLECTION_NAME,
                         TEXT_DIR, TOP_K)
 from app.core.bm25_index import BM25Index, is_available
 from app.core.ingestion import iter_all_chunks
+from app.core.query_intent import DrugCatalog, target_sections
+from app.knowledge.source_registry import classify_document
 
 logger = logging.getLogger("med_safety.retrieval")
 
@@ -248,35 +253,25 @@ SYMPTOM_SYNONYMS = {
     "心口疼": "胸痛",
 }
 
-# 问题意图 -> 目标章节：口语问题映射到说明书【章节】结构，拼入查询提升语义贴近度，
-# 让「孕妇能不能吃 X」「X 怎么吃」类问题优先命中对应章节分块（检索增强，不影响来源均衡）
-SECTION_PROBES = [
-    (r"孕妇|哺乳|儿童|小孩|婴幼儿|老人|老年人|肝肾功能|肝功能|肾功能", "特殊人群用药"),
-    (r"怎么吃|怎么喝|怎么用|怎么使用|剂量|用量|饭前|饭后|一次|一天", "用法用量"),
-    (r"禁忌|不能吃|禁用|慎用|过敏", "禁忌"),
-    (r"注意|高血压|糖尿病|心脏病", "注意事项"),
-    (r"成分|含什么|组成", "成分"),
-    (r"不良反应|副作用|副反应", "不良反应"),
-    (r"适应症|治什么|有什么用|什么病", "适应症"),
-    (r"相互作用|一起吃|同服|同时服用|合用", "药物相互作用"),
-    (r"贮藏|保存|冷藏|存放", "贮藏"),
-]
+def _symptom_terms(query: str) -> set[str]:
+    """无药名的症状问法只取与正向症状直接相关的适应症，避免把副作用当用途。"""
+    terms = set()
+    for term in set(SYMPTOM_SYNONYMS) | set("发热 腹泻 头痛 腹痛 牙痛 咽痛 咳嗽 感冒 鼻塞".split()):
+        if re.search(r"(?<!没有)(?<!不是)(?<!无)" + term, query):
+            terms.update(SYMPTOM_SYNONYMS.get(term, term).split())
+            terms.add(term)
+    return terms
 
 
 def _expand_query(query: str) -> str:
     extra = [v for k, v in SYMPTOM_SYNONYMS.items() if k in query]
-    # 章节探针：命中一种意图即追加目标章节词（最多 2 个，避免噪声）
-    for pat, section in SECTION_PROBES:
-        if re.search(pat, query) and section not in extra:
-            extra.append(section)
-            if len(extra) >= 2:
-                break
+    extra.extend(target_sections(query)[:2])
     return " ".join([query] + extra)
 
 
 def _l2_to_cosine(distance: float) -> float:
-    """把 Chroma 默认 l2 距离转为余弦相似度（向量已归一化：cos = 1 - d²/2）。"""
-    return max(0.0, 1.0 - (distance * distance) / 2.0)
+    """Chroma 的默认 L2 分数已经是欧氏距离的平方，嵌入向量已归一化。"""
+    return max(0.0, 1.0 - distance / 2.0)
 
 
 class KnowledgeBase:
@@ -297,6 +292,35 @@ class KnowledgeBase:
                 logger.info("BM25 稀疏索引已加载: %s", bm25_path)
             except Exception as exc:
                 logger.warning("BM25 索引加载失败，降级为纯向量检索: %s", exc)
+
+    @cached_property
+    def catalog(self) -> DrugCatalog:
+        # 仅缓存本索引版本的名称，切换版本时随 KnowledgeBase 一并失效。
+        rows = self.db.get(include=["metadatas"])["metadatas"]
+        names = {row["drug"] for row in rows if row and row.get("drug")}
+        return DrugCatalog(n for n in names if classify_document(n)["source_type"] == "official_label")
+
+    def _label_search(self, query: str, groups: list[list[str]], k: int) -> List[Document]:
+        # 先覆盖各个被询问的成分，再补齐同一成分的其他剂型。
+        names = list(dict.fromkeys(name for group in groups for name in group))
+        where = {"drug": {"$in": names}}
+        sections = target_sections(query)
+        if not sections:
+            hits = self.db.similarity_search_with_score(query, k=k * 5, filter=where)
+            return _diversify([d for d, _ in hits], k)
+        rows = self.db.get(where=where, include=["documents", "metadatas"])
+        by_section = defaultdict(list)
+        for content, meta in zip(rows["documents"], rows["metadatas"]):
+            if meta["section"] in sections:
+                by_section[meta["drug"], meta["section"]].append(
+                    Document(page_content=content, metadata=meta))
+        # 每个成分的每个问题先取一块，再补其他剂型和长章节的后续块。
+        for chunks in by_section.values():
+            chunks.sort(key=lambda d: d.metadata.get("chunk_index", 0))
+        order = dict.fromkeys((name, section) for forms in zip_longest(*groups)
+                              for section in sections for name in forms if name)
+        batches = [by_section[key] for key in order if key in by_section]
+        return [doc for row in zip_longest(*batches) for doc in row if doc is not None][:k]
 
     def _enrich(self, query: str) -> str:
         """查询扩展：口语症状同义词 + 章节探针 + 精确药名补足。"""
@@ -335,21 +359,47 @@ class KnowledgeBase:
 
     def top_relevance(self, query: str) -> float:
         """返回查询的 top-1 余弦相关度（供置信度门控判断）。无结果返回 0.0。"""
+        groups = self.catalog.match(query) if "本草纲目" not in query and "古籍" not in query else []
+        if groups is None:
+            return 0.0
+        if groups:
+            names = [name for group in groups for name in group]
+            where = {"drug": {"$in": names}}
+            sections = target_sections(query)
+            if sections:
+                where = {"$and": [where, {"section": {"$in": sections}}]}
+            hits = self.db.similarity_search_with_score(_expand_query(query), k=1, filter=where)
+            return _l2_to_cosine(hits[0][1]) if hits else 0.0
         hits = self._scored_search(query, fetch_k=1)
         return hits[0][1] if hits else 0.0
 
-    def search(self, query: str, k: int = TOP_K, hybrid: bool = True) -> List[Document]:
-        """全库均衡检索：查询扩展提升召回，来源均衡抽取（各来源等额、无优先级），
-        支持「病症 → 药物」的跨来源综合推荐。
-
-        hybrid=True 走 BM25+向量 RRF 融合（默认）；False 退回纯向量，供 A/B 评测。
-        开启重排时先对融合候选精排，再来源均衡抽取。
-        """
+    def search(self, query: str, k: int = TOP_K, hybrid: bool = True, *,
+               browse: bool = False) -> List[Document]:
+        """指定药品时按当前索引元数据定位，开放式问题使用混合召回和来源轮转。"""
+        if k <= 0 or not query.strip():
+            return []
+        historical = "本草纲目" in query or "古籍" in query
+        if not historical:
+            groups = self.catalog.match(query, browse=browse)
+            if groups is None:
+                return []
+            if groups:
+                return self._label_search(query, groups, k)
+            symptoms = _symptom_terms(query)
+            if symptoms and re.search(r"怎么办|吃什么|用什么|吃.*药|用.*药|怎么治|缓解", query):
+                hits = self.db.similarity_search_with_score(
+                    _expand_query(query), k=k * 5, filter={"section": "适应症"})
+                relevant = [doc for doc, _ in hits if any(
+                    term in doc.metadata.get("text", doc.page_content) for term in symptoms)]
+                return _diversify(relevant, k)
         fetch_k = k * 5
         if hybrid:
             fused = self._hybrid_search(query, fetch_k)
         else:
             fused = [doc for doc, _ in self._scored_search(query, fetch_k)]
+        if not historical:
+            fused = [d for d in fused if classify_document(
+                d.metadata["drug"])["source_type"] != "classical_literature"]
         if RERANK_ENABLED:
             from app.core.rerank import rerank
             fused = rerank(query, fused)

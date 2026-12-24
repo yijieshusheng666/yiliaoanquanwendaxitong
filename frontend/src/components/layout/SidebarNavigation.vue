@@ -17,7 +17,7 @@ const navGroups = [
     label: '工作台',
     items: [
       { title: '智能问答', icon: 'chatlinesquare', path: '/chat' },
-      { title: '医疗知识', icon: 'book', path: '/knowledge' },
+      { title: '知识检索', icon: 'book', path: '/knowledge' },
     ],
   },
   {

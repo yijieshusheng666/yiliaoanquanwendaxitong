@@ -3,6 +3,7 @@ import { motion } from 'motion-v'
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
+import ActionConfirmDialog from '@/components/ActionConfirmDialog.vue'
 import { listConversations } from '@/api/conversation'
 import type { Conversation } from '@/types'
 
@@ -31,8 +32,13 @@ function fmtTime(ts: number) {
   })
 }
 
-function openConversation(id: string) {
-  router.push({ path: '/chat', query: { session_id: id } })
+const pendingSession = ref<Conversation | null>(null)
+
+function restoreSession() {
+  const item = pendingSession.value
+  if (!item) return
+  pendingSession.value = null
+  router.push({ path: '/chat', query: { session_id: item.id } })
 }
 
 onMounted(async () => {
@@ -107,13 +113,20 @@ onMounted(async () => {
             <strong>{{ item.title || '未命名会话' }}</strong>
             <span>{{ fmtTime(item.updated_at) }} · {{ item.msg_count }} 条消息</span>
           </div>
-          <button type="button" class="row-action" @click="openConversation(item.id)">
+          <button type="button" class="row-action" aria-haspopup="dialog" @click="pendingSession = item">
             恢复会话 <span aria-hidden="true">→</span>
           </button>
         </li>
       </ul>
     </section>
   </motion.div>
+  <ActionConfirmDialog
+    v-if="pendingSession"
+    action="restore"
+    :subject="pendingSession.title || '未命名会话'"
+    @cancel="pendingSession = null"
+    @confirm="restoreSession"
+  />
 </template>
 
 <style scoped>

@@ -3,6 +3,7 @@ import { motion } from 'motion-v'
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
+import LeafletDialog from './LeafletDialog.vue'
 import { searchKnowledge, type KnowledgeResult } from '@/api/knowledge'
 
 const props = withDefaults(defineProps<{
@@ -12,8 +13,8 @@ const props = withDefaults(defineProps<{
   showCategories?: boolean
   suggestions?: string[]
 }>(), {
-  title: '医疗知识中心',
-  description: '查询药品说明书、医学知识和专业资料。',
+  title: '知识检索',
+  description: '按药品、疾病或症状检索说明书，点击结果查看各章节原文。',
   sectionFilter: '',
   showCategories: false,
   suggestions: () => ['布洛芬', '阿司匹林 相互作用', '孕妇用药', '服药后胸闷'],
@@ -26,6 +27,7 @@ const loading = ref(false)
 const searched = ref(false)
 const error = ref('')
 const results = ref<KnowledgeResult[]>([])
+const selected = ref<KnowledgeResult | null>(null)
 let searchSeq = 0
 
 async function search() {
@@ -80,7 +82,7 @@ function clearSearch() {
       :transition="{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }"
     >
       <div class="page-copy">
-        <p class="eyebrow">知识检索 · 说明书溯源</p>
+        <p class="eyebrow">药品说明书 · 原文溯源</p>
         <h1 id="knowledge-title">{{ title }}</h1>
         <p class="hero-desc">{{ description }}</p>
       </div>
@@ -108,7 +110,7 @@ function clearSearch() {
               class="field search-input"
               type="search"
               placeholder="搜索药品、疾病、症状或章节"
-              aria-label="搜索医疗知识"
+              aria-label="搜索药品、疾病、症状或章节"
               autocomplete="off"
             />
             <button
@@ -177,7 +179,7 @@ function clearSearch() {
       >
         <span class="category-icon"><AppIcon name="shield" :size="18" /></span>
         <span class="category-body">
-          <strong>医学知识</strong>
+          <strong>疾病与症状</strong>
           <span>疾病、症状、检查与专业章节</span>
         </span>
         <span class="category-arrow" aria-hidden="true">→</span>
@@ -232,21 +234,36 @@ function clearSearch() {
         </div>
 
         <ul v-else-if="results.length" class="result-list glass-card">
-          <li v-for="(item, index) in results" :key="item.id" class="result-row">
-            <span class="result-index mono-label">{{ String(index + 1).padStart(2, '0') }}</span>
-            <div class="result-main">
-              <div class="result-head">
-                <strong>{{ item.title }}</strong>
-                <span v-if="item.section" class="chip">{{ item.section }}</span>
-                <span v-if="item.page_number" class="chip chip--accent">第 {{ item.page_number }} 页</span>
-              </div>
-              <p class="result-content">{{ item.content }}</p>
-              <p v-if="item.source" class="result-source">{{ item.source }}</p>
-            </div>
+          <li v-for="(item, index) in results" :key="item.id">
+            <button
+              class="result-row"
+              type="button"
+              aria-haspopup="dialog"
+              :aria-label="`查看${item.title}说明书，${item.section}`"
+              @click="selected = item"
+            >
+              <span class="result-index mono-label">{{ String(index + 1).padStart(2, '0') }}</span>
+              <span class="result-main">
+                <span class="result-head">
+                  <strong>{{ item.title }}</strong>
+                  <span v-if="item.section" class="chip">{{ item.section }}</span>
+                  <span v-if="item.page_number" class="chip chip--accent">第 {{ item.page_number }} 页</span>
+                </span>
+                <span class="result-content">{{ item.content }}</span>
+                <span v-if="item.source" class="result-source">{{ item.source }}</span>
+              </span>
+              <span class="result-action" aria-hidden="true">
+                <span>查看说明书</span>
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                  <path d="m6 3 5 5-5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+            </button>
           </li>
         </ul>
       </section>
     </div>
+    <LeafletDialog v-if="selected" :item="selected" @close="selected = null" />
   </section>
 </template>
 
@@ -653,18 +670,43 @@ function clearSearch() {
 
 .result-row {
   display: grid;
-  grid-template-columns: 32px minmax(0, 1fr);
+  width: 100%;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
   gap: var(--space-3);
   padding: var(--space-4) 20px;
   border-bottom: 1px solid var(--line);
   transition: background-color var(--duration-2) var(--ease-out);
 }
 
-.result-row:last-child {
+.result-list li:last-child .result-row {
   border-bottom: 0;
 }
 
-.result-row:hover {
+.result-row:focus-visible {
+  outline-offset: -3px;
+}
+
+.result-action {
+  display: flex;
+  align-items: center;
+  align-self: center;
+  gap: 4px;
+  font-size: var(--text-12);
+  color: var(--accent);
+}
+
+.result-source,
+.result-content {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.result-row:hover,
+.result-row:focus-visible {
   background: var(--canvas-2);
 }
 
@@ -748,8 +790,11 @@ function clearSearch() {
   .results-head {
     align-items: flex-start;
   }
+  .result-action span {
+    display: none;
+  }
   .result-row {
-    grid-template-columns: 26px minmax(0, 1fr);
+    grid-template-columns: 26px minmax(0, 1fr) auto;
     gap: var(--space-2);
     padding: var(--space-4) var(--space-3);
   }
