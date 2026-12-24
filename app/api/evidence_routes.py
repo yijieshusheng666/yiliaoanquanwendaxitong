@@ -72,13 +72,14 @@ async def get_evidence(evidence_id: str, request: Request,
 
 @router.get("/documents/{document_id}/content")
 async def get_document_content(document_id: str, request: Request,
+                               expected_hash: str = "",
                                user: Optional[dict] = Depends(get_optional_user),
                                x_anon_id: str = Header(default="")):
     """返回校验过版本哈希的原文文本（TXT 全文或 PDF 逐页文字），供原文阅读器使用。"""
     if _require_identity(request, user, x_anon_id) is None:
         return _error(401, "需要有效的访问身份")
     try:
-        return resolver.resolve_document_content(document_id)
+        return resolver.resolve_document_content(document_id, expected_hash.strip())
     except resolver.DocumentNotFound as exc:
         return _error(404, str(exc))
     except store.DocumentIntegrityError as exc:
@@ -89,13 +90,14 @@ async def get_document_content(document_id: str, request: Request,
 
 @router.get("/documents/{document_id}/file")
 async def get_document_file(document_id: str, request: Request,
+                            expected_hash: str = "",
                             user: Optional[dict] = Depends(get_optional_user),
                             x_anon_id: str = Header(default="")):
     """受权限保护地提供原始说明书文件（PDF.js 阅读 / 下载原始文档）。"""
     if _require_identity(request, user, x_anon_id) is None:
         return _error(401, "需要有效的访问身份")
     try:
-        path, doc = resolver.resolve_document_file(document_id)
+        path, doc = resolver.resolve_document_file(document_id, expected_hash.strip())
     except resolver.DocumentNotFound as exc:
         return _error(404, str(exc))
     except store.DocumentIntegrityError as exc:

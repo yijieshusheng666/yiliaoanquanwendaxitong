@@ -8,7 +8,7 @@
       <span v-if="citedCount" class="list-cited">{{ citedCount }} 条被引用</span>
     </header>
 
-    <div class="list-body">
+    <div ref="listBody" class="list-body">
       <CitationCard
         v-for="item in items"
         :key="item.number"
@@ -24,7 +24,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import { useRevealHighlights } from '@/utils/revealHighlights'
 import CitationCard from './CitationCard.vue'
 import type { AnswerCitation } from '@/types/evidence'
 import type { Source } from '@/types'
@@ -57,6 +58,9 @@ const items = computed(() =>
 const citedCount = computed(
   () => new Set((props.citations || []).map((c) => c.number)).size,
 )
+
+const listBody = ref<HTMLElement>()
+useRevealHighlights(listBody, '.citation-card.active', [() => props.activeNumber, () => props.sources])
 </script>
 
 <style scoped>

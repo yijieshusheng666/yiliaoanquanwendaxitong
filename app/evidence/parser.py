@@ -3,7 +3,7 @@
 - TXT：保持与 ``app.core.ingestion.split_sections/chunk_document`` 完全一致的
   章节切分与超长切分文本，同时计算每个分块在固定原文中的字符偏移（左闭右开）
   与行号；
-- PDF：优先用 PyMuPDF(fitz) 提取每页文字与 span 坐标。只有当一个文档的全部分块
+- PDF：优先用 PyMuPDF(fitz) 提取每页文字与字符坐标。只有当一个文档的全部分块
   都能在 PDF 规范化全文中按顺序精确匹配时，才把 PDF 作为展示原文（页码 + 坐标），
   否则回退到 TXT 原文（行号 + 字符偏移）——绝不把与检索文本不一致的旧版 PDF
   当作证据原文展示。
@@ -176,7 +176,7 @@ def parse_txt_chunks(raw: str, drug: str) -> List[dict]:
 
 
 def extract_pdf_info(pdf_path: Path) -> Optional[dict]:
-    """用 PyMuPDF 提取 PDF 每页文本、span 坐标与规范化全文索引；失败/无文字返回 None。"""
+    """提取 PDF 文字，保留去除空白后每个字符在显示页面上的坐标。"""
     try:
         import fitz  # PyMuPDF
     except Exception:  # noqa: BLE001 - 未安装 PyMuPDF 时回退 TXT 定位
@@ -194,23 +194,35 @@ def extract_pdf_info(pdf_path: Path) -> Optional[dict]:
             page_no = page_index + 1
             rect = page.rect
             raw_lines: List[str] = []
-            for block in page.get_text("dict").get("blocks", []) or []:
+            rotation = page.rotation_matrix if page.rotation else None
+            flags = fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES
+            for block in page.get_text("rawdict", flags=flags).get("blocks", []) or []:
                 if block.get("type") != 0:
                     continue
                 for line in block.get("lines", []) or []:
                     line_text = ""
                     for span in line.get("spans", []) or []:
-                        text = span.get("text", "") or ""
-                        if not text:
-                            continue
+                        chars = span.get("chars", [])
+                        text = "".join(ch["c"] for ch in chars)
                         line_text += text
                         ntext = normalize_text(text)
                         if not ntext:
                             continue
-                        bbox = span.get("bbox") or [0, 0, 0, 0]
+                        # PyMuPDF 的文字坐标基于未旋转页面，page.rect 和 PDF.js
+                        # 的默认视口则已经应用了 /Rotate。只在此处做一次转换。
+                        bounds = []
+                        for ch in chars:
+                            value = normalize_text(ch["c"])
+                            if not value:
+                                continue
+                            bbox = ch["bbox"]
+                            if rotation is not None:
+                                bbox = tuple(fitz.Rect(bbox) * rotation)
+                            bounds.extend([bbox] * len(value))
                         spans.append({
                             "page": page_no,
-                            "bbox": [float(v) for v in bbox[:4]],
+                            "start": len(char_spans),
+                            "bounds": bounds,
                             "page_width": float(rect.width),
                             "page_height": float(rect.height),
                         })
@@ -250,25 +262,22 @@ def locate_chunks_in_pdf(pdf_info: dict, chunks: List[dict]) -> Optional[List[di
         if not nc:
             return None
         pos = norm_full.find(nc, cursor)
-        if pos < 0:
-            # 重复文本/跨章节顺序差异：回退到全文查找
-            pos = norm_full.find(nc)
+        # 不能回到已消费的段落复用同一句话，否则会把后面的引用标到前一节。
         if pos < 0:
             return None
         end = pos + len(nc)
         cursor = end
-        span_indices: List[int] = []
-        seen_spans = set()
-        for idx in char_spans[pos:end]:
-            if idx not in seen_spans:
-                seen_spans.add(idx)
-                span_indices.append(idx)
-        if not span_indices:
-            return None
         boxes = []
-        for idx in span_indices:
+        for idx in dict.fromkeys(char_spans[pos:end]):
             sp = spans[idx]
-            x0, y0, x1, y1 = sp["bbox"]
+            # 一个 span 可能还包含标题或相邻分块。只合并交集中的字符框。
+            start = sp["start"]
+            bounds = sp["bounds"][max(0, pos - start):end - start]
+            left, top, right, bottom = zip(*bounds)
+            x0, y0 = max(0, min(left)), max(0, min(top))
+            x1, y1 = min(sp["page_width"], max(right)), min(sp["page_height"], max(bottom))
+            if x1 <= x0 or y1 <= y0:
+                return None
             boxes.append({
                 "page": sp["page"],
                 "x": round(x0, 2),
@@ -278,8 +287,10 @@ def locate_chunks_in_pdf(pdf_info: dict, chunks: List[dict]) -> Optional[List[di
                 "page_width": round(sp["page_width"], 2),
                 "page_height": round(sp["page_height"], 2),
             })
+        if not boxes:
+            return None
         locations.append({
-            "page_number": spans[span_indices[0]]["page"],
+            "page_number": boxes[0]["page"],
             "boxes": boxes,
             "start_offset": pos,
             "end_offset": end,

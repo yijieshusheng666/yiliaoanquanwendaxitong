@@ -176,6 +176,62 @@ def test_sync_locates_pdf_pages_and_boxes(evidence_env):
     assert second[0]["boxes"][0]["y"] < second[1]["boxes"][0]["y"]
 
 
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_pdf_boxes_cover_only_matched_characters_in_display_coordinates(tmp_path, rotation):
+    import fitz
+
+    path = tmp_path / "rotated.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((95, 150), "Prefix: target words. Suffix")
+        page.set_cropbox(fitz.Rect(15, 30, 580, 700))
+        page.set_rotation(rotation)
+        doc.save(path)
+
+    result = locate_chunks_in_pdf(extract_pdf_info(path), [{"content": "target words."}])
+    box, = result[0]["boxes"]
+    with fitz.open(path) as doc:
+        page = doc[0]
+        expected = page.search_for("target words.")[0] * page.rotation_matrix
+        assert (box["page_width"], box["page_height"]) == (page.rect.width, page.rect.height)
+        assert (box["x"], box["y"], box["width"], box["height"]) == pytest.approx(
+            (expected.x0, expected.y0, expected.width, expected.height), abs=0.01)
+
+
+def test_pdf_cross_page_range_cannot_reuse_an_earlier_match(tmp_path):
+    import fitz
+
+    path = tmp_path / "two_pages.pdf"
+    with fitz.open() as doc:
+        for text in ("Heading: start", "end. Other text."):
+            doc.new_page().insert_text((72, 100), text)
+        doc.save(path)
+    info = extract_pdf_info(path)
+    chunks = [{"content": "start end."}]
+    result = locate_chunks_in_pdf(info, chunks)
+    assert [box["page"] for box in result[0]["boxes"]] == [1, 2]
+    assert locate_chunks_in_pdf(info, chunks * 2) is None
+
+
+def test_sync_refreshes_stale_pdf_boxes_without_changing_document(evidence_env):
+    _, texts, pdfs = evidence_env
+    _write_doc(texts, pdfs, "Example", "【A】target", pdf_lines=["Header target footer"])
+    store.sync_documents()
+    chunk_id = store.find_chunk_id("Example", "A", "target")
+    original = store.get_chunk_location(chunk_id)
+    conn = store._connect()
+    try:
+        conn.execute("UPDATE chunk_locations SET bbox_json='{}' WHERE chunk_id=?", (chunk_id,))
+        conn.commit()
+    finally:
+        conn.close()
+    assert store.sync_documents()["updated"] == 1
+    refreshed = store.get_chunk_location(chunk_id)
+    assert refreshed["bbox"] == original["bbox"]
+    assert refreshed["file_hash"] == original["file_hash"]
+    assert store.sync_documents()["skipped"] == 1
+
+
 def test_pdf_mismatch_or_missing_falls_back_to_txt_honestly(evidence_env):
     data, texts, pdfs = evidence_env
     _write_doc(texts, pdfs, "OldPdfDrug", TXT_REPEAT,
@@ -364,6 +420,14 @@ def test_evidence_and_document_api_security(evidence_env):
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("application/pdf")
     assert r.content.startswith(b"%PDF")
+
+    # 详情与原文是两次独立请求。两者之间换版时不能把旧坐标套到新文件上。
+    for endpoint in ("file", "content"):
+        path = f"/api/documents/{doc_id}/{endpoint}"
+        stale = client.get(path, params={"expected_hash": "sha256:old"}, headers=headers)
+        assert stale.status_code == 409 and stale.json()["code"] == "version_hash_mismatch"
+        current = client.get(path, params={"expected_hash": src["document_hash"]}, headers=headers)
+        assert current.status_code == 200
 
     # 纯 TXT 文档：内容与文件接口返回原始文本（与磁盘文件逐字节一致）
     expected_raw = (texts / "TxtDrug.txt").read_bytes().decode("utf-8")

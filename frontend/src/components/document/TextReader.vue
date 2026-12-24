@@ -1,7 +1,7 @@
 <template>
   <div class="text-reader-wrap">
     <p v-if="clipped" class="window-note">
-      已定位到第 {{ activeLineNo }} 行，仅显示第 {{ windowStart + 1 }}–{{ windowEnd }} 行（共 {{ totalLines }} 行）
+      <template v-if="activeLineNo">已定位到第 {{ activeLineNo }} 行，</template>仅显示第 {{ windowStart + 1 }}–{{ windowEnd }} 行（共 {{ totalLines }} 行）
     </p>
     <div ref="scrollEl" class="text-reader" :style="{ fontSize: `${(13 * zoom).toFixed(1)}px` }">
       <div
@@ -24,15 +24,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
-
-interface TextLine {
-  no: number
-  before: string
-  mark: string
-  after: string
-  active: boolean
-}
+import { computed, ref } from 'vue'
+import { textLines } from './textLines'
+import { useRevealHighlights } from '@/utils/revealHighlights'
 
 const props = withDefaults(
   defineProps<{
@@ -47,52 +41,11 @@ const props = withDefaults(
 
 const scrollEl = ref<HTMLElement>()
 
-const allLines = computed(() => {
-  const raw = props.content || ''
-  const result: Array<{ no: number; start: number; before: string; mark: string; after: string; active: boolean }> = []
-  const start = props.available ? props.startOffset : null
-  const end = props.available ? props.endOffset : null
-  const validRange =
-    start !== null && end !== null && start !== undefined && end !== undefined &&
-    start >= 0 && end > start && end <= raw.length
-
-  let offset = 0
-  let lineNo = 1
-  const pieces = raw.split('\n')
-  for (let i = 0; i < pieces.length; i++) {
-    const rawLine = pieces[i]
-    const lineStartOffset = offset
-    const displayText = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
-    const lineEndOffset = lineStartOffset + displayText.length
-    offset += rawLine.length + 1
-    if (validRange && start !== null && end !== null) {
-      const is = Math.max(lineStartOffset, start)
-      const ie = Math.min(lineEndOffset, end)
-      if (is < ie) {
-        result.push({
-          no: lineNo,
-          start: lineStartOffset,
-          before: raw.slice(lineStartOffset, is),
-          mark: raw.slice(is, ie),
-          after: raw.slice(ie, lineEndOffset),
-          active: true,
-        })
-        lineNo += 1
-        continue
-      }
-    }
-    result.push({
-      no: lineNo,
-      start: lineStartOffset,
-      before: displayText,
-      mark: '',
-      after: '',
-      active: false,
-    })
-    lineNo += 1
-  }
-  return result
-})
+const allLines = computed(() => textLines(
+  props.content,
+  props.available ? props.startOffset : null,
+  props.available ? props.endOffset : null,
+))
 
 const totalLines = computed(() => allLines.value.length)
 
@@ -107,7 +60,14 @@ const windowBounds = computed(() => {
   const idx = activeIndex.value
   if (idx < 0) return { start: 0, end: Math.min(total, 80) }
   const start = Math.max(0, idx - 25)
-  const end = Math.min(total, idx + 45)
+  // 限制上下文行数，但不能截断引用本身。
+  let end = Math.min(total, idx + 45)
+  for (let i = total - 1; i >= end; i--) {
+    if (allLines.value[i].active) {
+      end = i + 1
+      break
+    }
+  }
   return { start, end }
 })
 
@@ -115,28 +75,9 @@ const windowStart = computed(() => windowBounds.value.start)
 const windowEnd = computed(() => windowBounds.value.end)
 const clipped = computed(() => totalLines.value > windowEnd.value - windowStart.value)
 
-const visibleLines = computed<TextLine[]>(() =>
-  allLines.value
-    .slice(windowStart.value, windowEnd.value)
-    .map((l) => ({ no: l.no, before: l.before, mark: l.mark, after: l.after, active: l.active })),
-)
+const visibleLines = computed(() => allLines.value.slice(windowStart.value, windowEnd.value))
 
-function scrollToActive() {
-  const container = scrollEl.value
-  if (!container) return
-  const active = container.querySelector('.txt-line.active') as HTMLElement | null
-  if (active) {
-    container.scrollTop = Math.max(0, active.offsetTop - container.clientHeight / 3)
-  } else {
-    container.scrollTop = 0
-  }
-}
-
-watch(
-  () => [props.content, props.startOffset, props.endOffset, props.available, windowStart.value],
-  () => nextTick(scrollToActive),
-  { immediate: true },
-)
+useRevealHighlights(scrollEl, '.txt-mark', [allLines, () => props.zoom])
 </script>
 
 <style scoped>

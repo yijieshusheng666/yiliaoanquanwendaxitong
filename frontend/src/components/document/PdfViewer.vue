@@ -46,6 +46,7 @@ import * as pdfjsLib from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
 import type { EvidenceBoundingBox } from '@/types/evidence'
+import { revealHighlights } from '@/utils/revealHighlights'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
 
@@ -73,7 +74,9 @@ const pageCount = ref(0)
 const currentPage = ref(1)
 const stageWidth = ref(0)
 const stageHeight = ref(0)
-const renderScale = ref(1)
+const pageWidth = ref(0)
+const pageHeight = ref(0)
+const renderedPage = ref<number | null>(null)
 
 let pdfDoc: PDFDocumentProxy | null = null
 let loadingTask: PDFDocumentLoadingTask | null = null
@@ -84,20 +87,25 @@ let disposed = false
 let renderSeq = 0
 
 const pageBoxes = computed(() =>
-  (props.boxes || []).filter((box) => Number(box.page) === currentPage.value),
+  props.boxes.filter((box) =>
+    Number(box.page) === currentPage.value && box.width > 0 && box.height > 0,
+  ),
 )
 
 const highlightActive = computed(
-  () => props.locationAvailable !== false && pageBoxes.value.length > 0,
+  () => !loading.value && !error.value && renderedPage.value === currentPage.value &&
+    props.locationAvailable && pageBoxes.value.length > 0,
 )
 
 function boxStyle(box: EvidenceBoundingBox) {
-  const k = renderScale.value
+  // 后端按可见页面左上角给出坐标。按比例映射到 CSS 页面，独立于画布像素密度。
+  const width = box.page_width || pageWidth.value
+  const height = box.page_height || pageHeight.value
   return {
-    left: `${box.x * k}px`,
-    top: `${box.y * k}px`,
-    width: `${box.width * k}px`,
-    height: `${box.height * k}px`,
+    left: `${100 * box.x / width}%`,
+    top: `${100 * box.y / height}%`,
+    width: `${100 * box.width / width}%`,
+    height: `${100 * box.height / height}%`,
   }
 }
 
@@ -128,6 +136,8 @@ function cancelRender() {
 }
 
 function cleanupDocument() {
+  renderSeq += 1
+  renderedPage.value = null
   cancelRender()
   pdfDoc = null
   if (loadingTask) {
@@ -146,6 +156,7 @@ async function renderCurrentPage() {
   const doc = pdfDoc
   if (!canvas || !container || !doc) return
   const seq = ++renderSeq
+  renderedPage.value = null
   cancelRender()
   try {
     const page = await doc.getPage(currentPage.value)
@@ -155,27 +166,28 @@ async function renderCurrentPage() {
     const fitScale = Math.min(1.35, Math.max(0.45, availableWidth / baseViewport.width))
     const scale = fitScale * Math.max(0.5, Math.min(2.6, props.zoom || 1))
     const viewport = page.getViewport({ scale })
-    const dpr = window.devicePixelRatio || 1
-    canvas.width = Math.max(1, Math.floor(viewport.width * dpr))
-    canvas.height = Math.max(1, Math.floor(viewport.height * dpr))
-    canvas.style.width = `${Math.floor(viewport.width)}px`
-    canvas.style.height = `${Math.floor(viewport.height)}px`
-    stageWidth.value = Math.floor(viewport.width)
-    stageHeight.value = Math.floor(viewport.height)
-    renderScale.value = scale
+    // 窄侧栏下小字号需要足够的采样像素；画布和高亮层共享同一 CSS 尺寸。
+    const dpr = Math.max(2, window.devicePixelRatio || 1)
+    canvas.width = Math.max(1, Math.round(viewport.width * dpr))
+    canvas.height = Math.max(1, Math.round(viewport.height * dpr))
+    stageWidth.value = viewport.width
+    stageHeight.value = viewport.height
+    pageWidth.value = baseViewport.width
+    pageHeight.value = baseViewport.height
     const ctx = canvas.getContext('2d')
     if (!ctx) throw new Error('canvas context unavailable')
-    const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined
-    renderTask = page.render({
+    const task = page.render({
       canvasContext: ctx,
       viewport,
-      ...(transform ? { transform } : {}),
+      transform: [canvas.width / viewport.width, 0, 0, canvas.height / viewport.height, 0, 0],
     })
-    await renderTask.promise
-    renderTask = null
+    renderTask = task
+    await task.promise
     if (seq !== renderSeq || disposed) return
+    renderTask = null
+    renderedPage.value = currentPage.value
     await nextTick()
-    scrollHighlightIntoView()
+    if (seq === renderSeq && !disposed) scrollHighlightIntoView()
   } catch (err) {
     const name = (err as { name?: string } | null)?.name
     if (name === 'RenderingCancelledException') return
@@ -187,24 +199,14 @@ async function renderCurrentPage() {
 }
 
 function scrollHighlightIntoView() {
-  const container = scrollEl.value
-  if (!container) return
-  const box = container.querySelector('.pdf-highlight') as HTMLElement | null
-  if (!box) {
-    container.scrollTop = 0
-    return
-  }
-  const top = box.offsetTop
-  const bottom = top + box.offsetHeight
-  if (top < container.scrollTop || bottom > container.scrollTop + container.clientHeight) {
-    container.scrollTop = Math.max(0, top - container.clientHeight / 3)
-  }
+  if (scrollEl.value) revealHighlights(scrollEl.value, '.pdf-highlight')
 }
 
 function goPage(page: number) {
   const target = clampPage(page)
   if (target === currentPage.value) return
   currentPage.value = target
+  void renderCurrentPage()
 }
 
 async function loadDocument() {
@@ -218,13 +220,12 @@ async function loadDocument() {
     error.value = '缺少原始文档地址。'
     return
   }
+  let task: PDFDocumentLoadingTask | null = null
   try {
-    loadingTask = pdfjsLib.getDocument({ url: props.url, withCredentials: true })
-    const doc = await loadingTask.promise
-    if (disposed) {
-      cleanupDocument()
-      return
-    }
+    task = pdfjsLib.getDocument({ url: props.url, withCredentials: true })
+    loadingTask = task
+    const doc = await task.promise
+    if (disposed || task !== loadingTask) return
     pdfDoc = doc
     pageCount.value = doc.numPages
     currentPage.value = clampPage(props.pageNumber || 1)
@@ -233,7 +234,7 @@ async function loadDocument() {
     await nextTick()
     await renderCurrentPage()
   } catch (err) {
-    if (disposed) return
+    if (disposed || task !== loadingTask) return
     loading.value = false
     error.value = friendlyError(err)
     emit('error', error.value)
@@ -248,19 +249,6 @@ watch(
 )
 
 watch(
-  () => props.pageNumber,
-  (page) => {
-    if (!pdfDoc || !page) return
-    const target = clampPage(page)
-    if (target !== currentPage.value) currentPage.value = target
-  },
-)
-
-watch(currentPage, () => {
-  if (pdfDoc) void renderCurrentPage()
-})
-
-watch(
   () => props.zoom,
   () => {
     if (pdfDoc) void renderCurrentPage()
@@ -268,9 +256,11 @@ watch(
 )
 
 watch(
-  () => props.boxes,
+  [() => props.pageNumber, () => props.boxes, () => props.locationAvailable],
   () => {
-    nextTick(scrollHighlightIntoView)
+    if (!pdfDoc) return
+    if (props.pageNumber) goPage(props.pageNumber)
+    if (renderedPage.value === currentPage.value) nextTick(scrollHighlightIntoView)
   },
 )
 
@@ -289,7 +279,6 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
-  renderSeq += 1
   window.clearTimeout(resizeTimer)
   resizeObserver?.disconnect()
   resizeObserver = null
@@ -372,8 +361,13 @@ onBeforeUnmount(() => {
   padding: 12px;
   background: #ecece7;
   display: flex;
-  justify-content: center;
   align-items: flex-start;
+}
+
+.pdf-stage,
+.pdf-state {
+  /* 仅在有余量时居中，溢出时让页首始终可滚动到达。 */
+  margin-inline: auto;
 }
 
 .pdf-state {
@@ -398,6 +392,8 @@ onBeforeUnmount(() => {
 
 .pdf-canvas {
   display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .pdf-overlay {
@@ -408,10 +404,8 @@ onBeforeUnmount(() => {
 
 .pdf-highlight {
   position: absolute;
-  background: rgba(253, 226, 110, 0.55);
-  border: 1px solid rgba(214, 165, 20, 0.75);
-  border-radius: 2px;
-  box-sizing: border-box;
+  background: rgba(255, 218, 70, 0.55);
+  border-radius: 1px;
   mix-blend-mode: multiply;
 }
 </style>

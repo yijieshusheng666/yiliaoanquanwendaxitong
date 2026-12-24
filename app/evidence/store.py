@@ -185,14 +185,21 @@ def sync_documents(text_dir: Optional[Path] = None,
                 if (not force and old is not None
                         and old.get("file_hash") == record["file_hash"]
                         and old.get("text_hash") == record["text_hash"]):
-                    # 额外确认分块仍在（防止外部误删分块后永久跳过）
-                    cnt = conn.execute(
-                        "SELECT COUNT(*) FROM document_chunks WHERE document_id=?",
-                        (doc_id,)).fetchone()[0]
-                    if cnt == len(record["chunks"]):
+                    # 文件未变时，定位算法升级或旧坐标缺失仍须刷新。
+                    saved = conn.execute(
+                        "SELECT c.id, l.page_number, l.start_offset, l.end_offset, l.bbox_json "
+                        "FROM document_chunks c JOIN chunk_locations l ON l.chunk_id=c.id "
+                        "WHERE c.document_id=? ORDER BY c.chunk_index", (doc_id,)).fetchall()
+                    chunks = record["chunks"]
+                    if len(saved) == len(chunks) and all(
+                        tuple(row) == (chunk["chunk_id"], chunk["page_number"],
+                                       chunk["loc_start_offset"], chunk["loc_end_offset"],
+                                       chunk["bbox_json"])
+                        for row, chunk in zip(saved, chunks)
+                    ):
                         summary["skipped"] += 1
                         summary["documents"] += 1
-                        summary["chunks"] += cnt
+                        summary["chunks"] += len(chunks)
                         continue
 
                 conn.execute("BEGIN IMMEDIATE")

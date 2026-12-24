@@ -227,6 +227,14 @@ def _pdf_boxes(row: dict) -> List[dict]:
     return list(bbox.get("boxes") or [])
 
 
+def _check_version(doc: dict, expected_hash: str) -> None:
+    if expected_hash and expected_hash != doc["file_hash"]:
+        raise store.DocumentIntegrityError(
+            "说明书版本已更新，与生成答案时使用的版本不一致",
+            code="version_hash_mismatch",
+        )
+
+
 def resolve_evidence_detail(evidence_id: str, expected_hash: str = "") -> dict:
     """GET /api/evidence/{evidence_id} 的响应体。
 
@@ -254,11 +262,7 @@ def resolve_evidence_detail(evidence_id: str, expected_hash: str = "") -> dict:
         "text_path": row.get("text_path"),
         "text_hash": row.get("text_hash"),
     }
-    if expected_hash and expected_hash != doc["file_hash"]:
-        raise store.DocumentIntegrityError(
-            "说明书版本已更新，与生成答案时使用的版本不一致",
-            code="version_hash_mismatch",
-        )
+    _check_version(doc, expected_hash)
     path, raw_text = store.read_verified_document(doc)
     loc = _location_from_row(row)
     content = row.get("content") or ""
@@ -308,18 +312,19 @@ def resolve_evidence_detail(evidence_id: str, expected_hash: str = "") -> dict:
     }
 
 
-def resolve_document_record(document_id: str) -> dict:
+def resolve_document_record(document_id: str, expected_hash: str = "") -> dict:
     if not is_valid_document_id(document_id):
         raise DocumentNotFound("文档不存在")
     doc = store.get_document(document_id)
     if doc is None:
         raise DocumentNotFound("文档不存在")
+    _check_version(doc, expected_hash)
     return doc
 
 
-def resolve_document_content(document_id: str) -> dict:
+def resolve_document_content(document_id: str, expected_hash: str = "") -> dict:
     """GET /api/documents/{document_id}/content：校验哈希后返回原文文本。"""
-    doc = resolve_document_record(document_id)
+    doc = resolve_document_record(document_id, expected_hash)
     _, text = store.read_verified_document(doc)
     fmt = doc.get("document_format") or "txt"
     payload = {
@@ -346,8 +351,8 @@ def resolve_document_content(document_id: str) -> dict:
     return payload
 
 
-def resolve_document_file(document_id: str) -> tuple:
+def resolve_document_file(document_id: str, expected_hash: str = "") -> tuple:
     """GET /api/documents/{document_id}/file：返回 (路径, 文档记录)。"""
-    doc = resolve_document_record(document_id)
+    doc = resolve_document_record(document_id, expected_hash)
     path, _ = store.read_verified_document(doc)
     return path, doc

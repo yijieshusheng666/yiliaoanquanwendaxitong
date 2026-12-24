@@ -133,11 +133,12 @@
             <PdfViewer
               v-else-if="docFormat === 'pdf' && detail"
               :key="`pdf-${detail.document.id}`"
-              :url="detail.document_url"
+              :url="downloadUrl"
               :page-number="detail.location.page_number"
               :boxes="detail.location.bounding_boxes"
               :location-available="detail.location_available"
               :zoom="zoom"
+              @error="pdfFailed = true"
             />
 
             <TextReader
@@ -191,6 +192,7 @@ const emit = defineEmits<{
 const zoom = ref(1)
 const detail = ref<EvidenceDetail | null>(null)
 const detailError = ref('')
+const pdfFailed = ref(false)
 const textContent = ref<DocumentContentPayload | null>(null)
 const loading = ref(false)
 
@@ -247,8 +249,9 @@ const versionLabel = computed(() => {
   if (!v) return ''
   return String(v).length > 22 ? `${String(v).slice(0, 22)}…` : String(v)
 })
-const downloadUrl = computed(() =>
-  detail.value?.document_url || (docId.value ? documentFileUrl(docId.value) : ''),
+const downloadUrl = computed(() => docId.value
+  ? documentFileUrl(docId.value, detail.value?.document.hash || activeSource.value?.document_hash)
+  : '',
 )
 const canDownload = computed(
   () => !!downloadUrl.value && hasDocument.value && !detailError.value,
@@ -256,7 +259,7 @@ const canDownload = computed(
 
 const locationTone = computed<'ok' | 'warn' | 'muted'>(() => {
   if (!activeSource.value) return 'muted'
-  if (detailError.value) return 'warn'
+  if (detailError.value || pdfFailed.value) return 'warn'
   if (!hasDocument.value) return 'muted'
   if (loading.value) return 'muted'
   if (detail.value?.location_available) return 'ok'
@@ -270,6 +273,7 @@ const locationStatusText = computed(() => {
     return s.source_type === 'ddi_database' ? '无原文文档' : '无定位信息'
   }
   if (detailError.value) return '无法定位'
+  if (pdfFailed.value) return '原文加载失败'
   if (loading.value) return '校验中…'
   const d = detail.value
   if (!d) return s.location_available ? '已记录位置' : '暂无法精准定位'
@@ -324,6 +328,7 @@ async function loadActive() {
   const source = activeSource.value
   detail.value = null
   detailError.value = ''
+  pdfFailed.value = false
   textContent.value = null
   loading.value = false
   zoom.value = 1
@@ -354,10 +359,10 @@ async function loadActive() {
     detail.value = res
     if (res.document.format !== 'pdf') {
       const cached = docContentCache.get(res.document.id)
-      if (cached) {
+      if (cached && res.document.hash && cached.document.hash === res.document.hash) {
         textContent.value = cached
       } else {
-        const payload = await getDocumentContent(res.document.id)
+        const payload = await getDocumentContent(res.document.id, res.document.hash)
         if (seq !== loadSeq) return
         docContentCache.set(res.document.id, payload)
         textContent.value = payload
@@ -389,6 +394,7 @@ const activeKey = computed(() => {
     props.activeNumber,
     s.evidence_id || '',
     s.document_id || '',
+    s.document_hash || '',
     s.source_type || '',
     s.section || '',
   ].join('|')
