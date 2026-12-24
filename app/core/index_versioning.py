@@ -33,7 +33,7 @@ MANIFEST_PATH = L3_DIR / "build_manifest.json"
 _MANIFEST_VERSION = 2
 
 # 参与语料指纹的文件（相对项目 data/ 的路径）
-_FINGERPRINT_INPUTS = ("texts", "interactions.csv")
+_FINGERPRINT_INPUTS = ("texts", "interactions.csv", "import/leaflet_sources.json")
 
 
 def fingerprint_config() -> Dict[str, object]:

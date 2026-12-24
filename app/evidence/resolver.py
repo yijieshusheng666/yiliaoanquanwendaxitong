@@ -284,8 +284,10 @@ def resolve_evidence_detail(evidence_id: str, expected_hash: str = "") -> dict:
     if not loc["available"] and not loc.get("message"):
         loc["message"] = "暂无法精准定位原文"
 
+    from app.knowledge.source_registry import leaflet_source
+    url = leaflet_source(row.get("drug") or "", row.get("file_hash") or "")
     profile = classify_document(row.get("drug") or "", row.get("section_title") or "")
-    source_type = profile.get("source_type", "official_label")
+    source_type = "third_party_leaflet" if url else profile["source_type"]
     return {
         "evidence_id": evidence_id,
         "chunk_id": row["chunk_id"],
@@ -300,6 +302,7 @@ def resolve_evidence_detail(evidence_id: str, expected_hash: str = "") -> dict:
             "drug": doc["drug"],
         },
         "source_type": source_type,
+        "source_url": url,
         "evidence_level": source_profile(source_type).get("evidence_level"),
         "section_title": row.get("section_title") or "",
         "content": content,

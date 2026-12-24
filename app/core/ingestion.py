@@ -114,6 +114,8 @@ def iter_all_chunks(text_dir: Optional[Path] = None,
     text_dir = Path(text_dir or app_config.TEXT_DIR)
     pdf_dir = Path(pdf_dir or app_config.PDF_DIR)
     data_dir = Path(data_dir or app_config.DATA_DIR)
+    manifest = data_dir / "import" / "leaflet_sources.json"
+    sources = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
     pdf_map: Dict[str, Path] = {}
     if pdf_dir.exists():
         for pdf in sorted(pdf_dir.rglob("*.pdf")):
@@ -121,6 +123,9 @@ def iter_all_chunks(text_dir: Optional[Path] = None,
 
     for txt in sorted(text_dir.glob("*.txt")):
         record = parse_document_files(txt, pdf_map.get(txt.stem), data_dir)
+        source = sources.get(record["drug"], {})
+        if source.get("sha256") != record["text_hash"].removeprefix("sha256:"):
+            source = {}
         for index, chunk in enumerate(record["chunks"]):
             bbox = None
             if chunk.get("bbox_json"):
@@ -148,6 +153,7 @@ def iter_all_chunks(text_dir: Optional[Path] = None,
                 "bounding_boxes": bbox.get("boxes", []) if bbox else [],
                 "location_available": bool(chunk["location_available"]),
                 "source_hash": record["file_hash"],
+                "source_url": source.get("source_url"),
             }
 
 

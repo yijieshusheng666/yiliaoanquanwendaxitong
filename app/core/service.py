@@ -161,7 +161,8 @@ _RAG_TEMPLATE_BASE = """你是一名专业、谨慎的社区药师。请严格�
 4. 每个关键结论后必须标注引用编号，格式为英文方括号内单个数字，如 [1]；多条结论分别标注 [2] 等，编号对应【资料】条目序号。禁止使用 [n]、[1, 2, 3] 等其它格式。
 5. 联用证据不足时明确无法判断，未查到记录不代表安全。
 6. 使用中文。以「## 结论」开头，用一两句直接回答。按需用「## 用法用量」「## 注意事项」等标题组织补充信息，避免重复结论。
-7. 只能引用【资料】中实际存在的编号，禁止编造说明书页码、章节或原文；证据不足时必须明确说明。
+7. 第三方整理的说明书未经医学审核，引用时明确标注来源。其规则生成的风险标签不能作为临床分级，不依据这些标签作联用判断，不据此给出个体处方。
+8. 只能引用【资料】中实际存在的编号，禁止编造说明书页码、章节或原文；证据不足时必须明确说明。
 
 【资料】
 {context}
@@ -459,6 +460,7 @@ def _doc_evidence(doc) -> dict:
         drug=meta.get("drug", ""), section=meta.get("section", ""),
         text=meta.get("text", getattr(doc, "page_content", "")),
         chunk_id=meta.get("chunk_id") or None,
+        source_type=meta.get("source_type"), url=meta.get("source_url"),
         version=_index_version_name(),
     )
 
@@ -513,8 +515,9 @@ def _tool_retrieve(query: str,
     for d in docs:
         meta = getattr(d, "metadata", {}) or {}
         number = ledger.add(_doc_evidence(d))
+        note = "（第三方整理，风险标签未经医学审核）" if meta.get("source_type") == "third_party_leaflet" else ""
         parts.append(
-            f"[{number}] 来源:{meta.get('drug', '')}·{meta.get('section', '')} "
+            f"[{number}] 来源:{meta.get('drug', '')}{note}·{meta.get('section', '')} "
             f"{meta.get('text', '')}")
     return "\n".join(parts)
 
@@ -1243,6 +1246,7 @@ def _sources_from_docs(docs) -> List[dict]:
             section=meta.get("section", ""),
             text=meta.get("text", getattr(d, "page_content", "")),
             chunk_id=meta.get("chunk_id") or None,
+            source_type=meta.get("source_type"), url=meta.get("source_url"),
             version=version,
         ))
     return sources

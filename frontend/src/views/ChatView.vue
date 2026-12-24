@@ -70,6 +70,53 @@ const MODEL_STORAGE_KEY = 'medsafe_selected_model'
 const chatModels = ref<ChatModelOption[]>([])
 const selectedModelId = ref('')
 const modelMenuOpen = ref(false)
+const modelTrigger = ref<HTMLButtonElement>()
+const modelPopup = ref<HTMLElement>()
+
+// 手机软键盘和横屏会改变可见高度。弹层脱离输入框的滤镜与裁剪区域后按可见视口定位。
+function placeModelMenu() {
+  const trigger = modelTrigger.value
+  const popup = modelPopup.value
+  if (!trigger || !popup) return
+  const rect = trigger.getBoundingClientRect()
+  const viewport = window.visualViewport
+  const left = (viewport?.offsetLeft ?? 0) + 12
+  const top = (viewport?.offsetTop ?? 0) + 12
+  const right = left + (viewport?.width ?? window.innerWidth) - 24
+  const bottom = top + (viewport?.height ?? window.innerHeight) - 24
+  const width = Math.min(280, right - left)
+  const above = Math.min(bottom, rect.top - 8) - top
+  const below = bottom - Math.max(top, rect.bottom + 8)
+  const openAbove = above >= 260 || above >= below
+  popup.style.width = width + 'px'
+  popup.style.left = Math.max(left, Math.min(rect.right - width, right - width)) + 'px'
+  popup.style.maxHeight = Math.min(260, Math.max(above, below)) + 'px'
+  popup.style.top = (openAbove ? top + above - popup.offsetHeight : bottom - below) + 'px'
+}
+
+function closeModelMenu() {
+  modelMenuOpen.value = false
+  modelTrigger.value?.focus({ preventScroll: true })
+}
+
+watch(modelMenuOpen, (open, _, onCleanup) => {
+  if (!open || !modelPopup.value || !modelTrigger.value) return
+  placeModelMenu()
+  const observer = new ResizeObserver(placeModelMenu)
+  observer.observe(modelTrigger.value)
+  observer.observe(modelPopup.value)
+  const viewport = window.visualViewport
+  viewport?.addEventListener('resize', placeModelMenu)
+  viewport?.addEventListener('scroll', placeModelMenu)
+  window.addEventListener('resize', placeModelMenu)
+  modelPopup.value.querySelector<HTMLButtonElement>('.on')?.focus()
+  onCleanup(() => {
+    observer.disconnect()
+    viewport?.removeEventListener('resize', placeModelMenu)
+    viewport?.removeEventListener('scroll', placeModelMenu)
+    window.removeEventListener('resize', placeModelMenu)
+  })
+}, { flush: 'post' })
 
 const selectedModelLabel = computed(() => {
   const hit = chatModels.value.find((m) => m.id === selectedModelId.value)
@@ -94,7 +141,7 @@ async function refreshChatModels() {
 
 function chooseModel(id: string) {
   selectedModelId.value = id
-  modelMenuOpen.value = false
+  closeModelMenu()
   if (id) localStorage.setItem(MODEL_STORAGE_KEY, id)
   else localStorage.removeItem(MODEL_STORAGE_KEY)
 }
@@ -866,6 +913,9 @@ async function favoriteAnswer(msg: ChatMessage) {
                         <p><strong>就医指征：</strong>{{ warningOf(formOf(m)!) }}</p>
                       </div>
 
+                      <p v-if="m.sources?.some(s => s.source_type === 'third_party_leaflet') && !m.content.includes('未经医学审核')" class="answer-disclaimer">
+                        部分资料由第三方整理，未经医学审核。风险标签由规则生成，请核对正式说明书。
+                      </p>
                       <p v-if="disclaimerPattern.test(m.content)" class="answer-disclaimer">
                         {{ m.content.match(disclaimerPattern)?.[1] }}
                       </p>
@@ -990,7 +1040,9 @@ async function favoriteAnswer(msg: ChatMessage) {
               <div class="tools-right">
                 <div class="model-menu">
                   <button
+                    ref="modelTrigger"
                     class="mode-pill model-pill"
+                    aria-controls="chat-model-options"
                     title="选择本轮问答使用的模型"
                     aria-label="选择模型"
                     aria-haspopup="menu"
@@ -1004,32 +1056,36 @@ async function favoriteAnswer(msg: ChatMessage) {
                     </svg>
                   </button>
 
-                  <div v-if="modelMenuOpen" class="mode-pop model-pop" role="menu">
-                    <button
-                      class="mode-opt"
-                      :class="{ on: selectedModelId === '' }"
-                      role="menuitem"
-                      @click="chooseModel('')"
-                    >
-                      <span class="opt-title">默认模型</span>
-                      <span class="opt-desc">跟随系统当前启用的模型</span>
-                    </button>
-                    <button
-                      v-for="m in chatModels"
-                      :key="m.id"
-                      class="mode-opt"
-                      :class="{ on: selectedModelId === m.id }"
-                      role="menuitem"
-                      @click="chooseModel(m.id)"
-                    >
-                      <span class="opt-title">
-                        {{ m.model }}
-                        <span v-if="m.active" class="model-tag">默认</span>
-                      </span>
-                      <span class="opt-desc">{{ m.protocol === 'openai' ? 'OpenAI 兼容' : m.protocol }}</span>
-                    </button>
-                    <p v-if="!chatModels.length" class="model-empty">暂无已添加的模型，请先在管理后台添加</p>
-                  </div>
+                  <Teleport to="body">
+                    <div v-if="modelMenuOpen" class="model-overlay" @click.self="closeModelMenu" @keydown.esc.prevent="closeModelMenu">
+                      <div id="chat-model-options" ref="modelPopup" class="mode-pop model-pop" role="menu" aria-label="选择模型">
+                        <button
+                          class="mode-opt"
+                          :class="{ on: selectedModelId === '' }"
+                          role="menuitem"
+                          @click="chooseModel('')"
+                        >
+                          <span class="opt-title">默认模型</span>
+                          <span class="opt-desc">跟随系统当前启用的模型</span>
+                        </button>
+                        <button
+                          v-for="m in chatModels"
+                          :key="m.id"
+                          class="mode-opt"
+                          :class="{ on: selectedModelId === m.id }"
+                          role="menuitem"
+                          @click="chooseModel(m.id)"
+                        >
+                          <span class="opt-title">
+                            {{ m.model }}
+                            <span v-if="m.active" class="model-tag">默认</span>
+                          </span>
+                          <span class="opt-desc">{{ m.protocol === 'openai' ? 'OpenAI 兼容' : m.protocol }}</span>
+                        </button>
+                        <p v-if="!chatModels.length" class="model-empty">暂无已添加的模型，请先在管理后台添加</p>
+                      </div>
+                    </div>
+                  </Teleport>
                 </div>
 
                 <div class="mode-menu">
@@ -1082,7 +1138,7 @@ async function favoriteAnswer(msg: ChatMessage) {
               </div>
             </div>
 
-            <div v-if="modeMenuOpen || modelMenuOpen || attachmentMenuOpen" class="menu-scrim" @click="modeMenuOpen = false; modelMenuOpen = false; attachmentMenuOpen = false" />
+            <div v-if="modeMenuOpen || attachmentMenuOpen" class="menu-scrim" @click="modeMenuOpen = false; modelMenuOpen = false; attachmentMenuOpen = false" />
           </div>
         </div>
       </div>
@@ -2115,10 +2171,23 @@ async function favoriteAnswer(msg: ChatMessage) {
   white-space: nowrap;
 }
 
-.model-pop {
-  width: 220px;
-  max-height: 260px;
+.model-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+}
+
+.mode-pop.model-pop {
+  position: fixed;
+  inset: auto;
+  box-sizing: border-box;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+.model-pop .mode-opt:focus-visible {
+  outline-offset: -2px;
 }
 
 .model-tag {
@@ -2535,6 +2604,18 @@ async function favoriteAnswer(msg: ChatMessage) {
   .composer-box :deep(.el-textarea__inner) {
     font-size: var(--text-16);
     padding: var(--space-1);
+  }
+
+  .tools-right, .model-menu {
+    min-width: 0;
+  }
+
+  .mode-menu, .send-circle, .model-pill svg {
+    flex-shrink: 0;
+  }
+
+  .model-pill {
+    max-width: min(170px, 100%);
   }
 
   .mode-pill {

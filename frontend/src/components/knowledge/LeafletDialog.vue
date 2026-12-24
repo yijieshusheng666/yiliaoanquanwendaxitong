@@ -64,6 +64,10 @@ onMounted(() => {
           <div>
             <span class="label"><AppIcon name="book" :size="15" />药品说明书 {{ format }}</span>
             <h2 id="leaflet-title">{{ item.title }}</h2>
+            <p v-if="item.source_type === 'third_party_leaflet'" class="origin">
+              第三方整理，未经医学审核。风险标签由规则生成，请核对正式说明书。
+              <a v-if="item.source_url?.startsWith('https://')" :href="item.source_url" target="_blank" rel="noopener noreferrer">来源网页 ↗</a>
+            </p>
           </div>
           <button type="button" class="close" aria-label="关闭说明书" autofocus @click="dialog?.close()">
             <AppIcon name="close" :size="18" />
@@ -195,6 +199,8 @@ h3 { display: flex; align-items: center; gap: 10px; font-size: 15px; }
 .hit h3, .retry { color: var(--accent); }
 .tag { padding: 3px 7px; border-radius: 5px; font-size: 11px; }
 p { margin-top: 8px; font-size: 14px; line-height: 1.85; white-space: pre-wrap; }
+.origin { color: var(--ink-2); font-size: 12px; line-height: 1.5; white-space: normal; }
+.origin a { color: var(--accent); white-space: nowrap; }
 .pdf-text { white-space: normal; }
 .excerpt p + p { font-size: 13px; color: var(--ink-2); }
 @media (max-width: 640px) {

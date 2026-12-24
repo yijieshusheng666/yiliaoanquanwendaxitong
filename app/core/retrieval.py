@@ -102,6 +102,9 @@ def _to_documents(chunks) -> List[Document]:
             "document_format": c.get("document_format") or "txt",
             "section_title": c["section"],
         }
+        if c.get("source_url"):
+            metadata["source_url"] = c["source_url"]
+            metadata["source_type"] = "third_party_leaflet"
         if c.get("document_version"):
             metadata["document_version"] = str(c["document_version"])
         if c.get("source_hash"):
@@ -416,7 +419,8 @@ class KnowledgeBase:
         parts = []
         for i, d in enumerate(docs, 1):
             meta = d.metadata
-            parts.append(f"[{i}] {meta['drug']}【{meta['section']}】{meta.get('text', d.page_content)}")
+            note = "（第三方整理，未经医学审核）" if meta.get("source_type") == "third_party_leaflet" else ""
+            parts.append(f"[{i}] {meta['drug']}{note}【{meta['section']}】{meta.get('text', d.page_content)}")
         return "\n".join(parts)
 
     def format_tool_search(self, query: str, k: int = 3) -> str:

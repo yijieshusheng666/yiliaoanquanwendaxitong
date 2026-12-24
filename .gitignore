@@ -6,6 +6,7 @@ data/pdfs/
 data/texts/*
 !data/texts/本草纲目.txt
 data/import/
+data/drug_library_1000/
 data/drugbank/
 models/
 *.log

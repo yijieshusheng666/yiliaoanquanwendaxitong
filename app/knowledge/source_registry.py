@@ -10,9 +10,35 @@
 """
 from __future__ import annotations
 
+import json
+from functools import lru_cache
+from pathlib import Path
 from typing import Dict
 
+from app import config
+
+
+@lru_cache(maxsize=2)
+def _leaflet_manifest(path: Path, modified: int) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def leaflet_source(drug: str, file_hash: str) -> str | None:
+    """仅将来源绑定到对应版本的整理文本。"""
+    path = config.DATA_DIR / "import" / "leaflet_sources.json"
+    if not file_hash or not path.is_file():
+        return None
+    entry = _leaflet_manifest(path, path.stat().st_mtime_ns).get(drug, {})
+    if entry.get("sha256") == file_hash.removeprefix("sha256:"):
+        return entry.get("source_url")
+    return None
+
+
 SOURCE_PROFILES: Dict[str, Dict[str, str]] = {
+    "third_party_leaflet": {
+        "label": "第三方整理说明书", "evidence_level": "low",
+        "organization": "第三方整理，未经医学审核",
+    },
     "official_label": {
         "label": "官方药品说明书", "evidence_level": "high",
         "organization": "药品监管机构（说明书）",

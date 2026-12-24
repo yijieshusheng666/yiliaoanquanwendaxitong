@@ -18,7 +18,7 @@ from app.core.interaction_db import short_name
 _CITE_RE = re.compile(r"\[(\d+)\]")
 _SENTENCE_SPLIT_RE = re.compile(r"[。\n；;!?！？]")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[\u4e00-\u9fff]+")
-_DOSAGE_RE = re.compile(r"(一次|一日|每日|每次|剂量|用量|mg|毫克|毫升|ml|片|粒|岁)")
+_DOSAGE_RE = re.compile(r"(一次|一日|每日|每次|剂量|用量|mg|毫克|毫升|ml|片|粒)")
 _CONTRA_RE = re.compile(r"(禁忌|禁用|慎用|孕妇|哺乳|儿童|过敏|不良反应)")
 _INTERACTION_RE = re.compile(r"(同服|联用|合用|相互作用|一起吃|同时服用)")
 # 建议/安全提示属于基于风险证据的综合建议，不要求与原文逐词重合
@@ -28,7 +28,7 @@ _DOSAGE_SUPPORT_RE = re.compile(
 _CONTRA_SUPPORT_RE = re.compile(
     r"(禁忌|禁用|慎用|孕妇|哺乳|儿童|过敏|特殊人群|注意事项|不良反应)")
 _INTERACTION_SUPPORT_RE = re.compile(
-    r"(相互作用|合用|联用|同服|风险|禁忌|注意事项)")
+    r"(相互作用|合用|联用|同服|同时服用|一起吃|风险|禁忌|注意事项)")
 
 _STOP_BIGRAMS = {
     "患者", "建议", "可以", "需要", "注意", "以及", "如果", "但是", "因为",

@@ -45,6 +45,8 @@ def offline_answer(question: str, docs: List, hits: List[Dict], is_interaction: 
         if hits:
             lines.append("仅列出数据库中已收录的药物组合，未列出不代表安全。")
     else:
+        if any(d.metadata.get("source_type") == "third_party_leaflet" for d in docs):
+            lines.append("以下含第三方整理的说明书摘录，未经医学审核。风险标签由规则生成，请核对正式说明书。")
         sections = target_sections(question)
         # 对没有明确药品的症状查询，先说明证据边界，再列出可核对的原文。
         symptom_query = bool(docs) and all(d.metadata.get("section") == "适应症" for d in docs) and not any(
@@ -62,7 +64,8 @@ def offline_answer(question: str, docs: List, hits: List[Dict], is_interaction: 
                 continue
             shown.add((drug, section, text))
             sources.append(build_evidence_item(
-                drug=drug, section=section, text=text, chunk_id=meta.get("chunk_id") or None))
+                drug=drug, section=section, text=text, chunk_id=meta.get("chunk_id") or None,
+                source_type=meta.get("source_type"), url=meta.get("source_url")))
             if len(sources) > 1 or symptom_query:
                 lines.append(f"\n## {drug} · {section}")
             prefix = f"{drug}【{section}】" if len(sources) == 1 and not symptom_query else ""

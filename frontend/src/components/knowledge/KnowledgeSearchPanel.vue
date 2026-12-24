@@ -250,7 +250,9 @@ function clearSearch() {
                   <span v-if="item.page_number" class="chip chip--accent">第 {{ item.page_number }} 页</span>
                 </span>
                 <span class="result-content">{{ item.content }}</span>
-                <span v-if="item.source" class="result-source">{{ item.source }}</span>
+                <span v-if="item.source" class="result-source">
+                  {{ item.source }}<template v-if="item.source_type === 'third_party_leaflet'"> · 第三方整理，未经医学审核</template>
+                </span>
               </span>
               <span class="result-action" aria-hidden="true">
                 <span>查看说明书</span>

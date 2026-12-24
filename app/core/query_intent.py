@@ -91,7 +91,12 @@ class DrugCatalog:
     def dosage_clarification(self, question: str) -> str:
         if not re.search(_DOSAGE, question):
             return ""
-        for group in self.match(question) or []:
+        # 资料库可能同时收录通用名文件和多个具体剂型。通用名恰好命中文件名
+        # 也不能据此选定该文件的给药方式，尤其不能把注射剂内容用于口服问题。
+        if not self.match(question):
+            return ""
+        for name in self.mentions(question):
+            group = [n for n in self.aliases[name] if n in self.names]
             if len(group) > 1:
                 return (f"查到多个剂型，包括{'、'.join(group[:4])}。"
                         "请提供药盒上的完整药名和规格，确认后再查询用法用量。")

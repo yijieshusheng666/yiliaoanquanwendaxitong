@@ -43,6 +43,8 @@ def search_documents(query: str, limit: int = 10) -> List[dict]:
             "document_id": document_id,
             "document_version_id": metadata.get("document_version_id"),
             "source_hash": metadata.get("source_hash"),
+            "source_type": metadata.get("source_type"),
+            "source_url": metadata.get("source_url"),
             "page_number": metadata.get("page_number"),
             "start_offset": metadata.get("start_offset"),
             "end_offset": metadata.get("end_offset"),

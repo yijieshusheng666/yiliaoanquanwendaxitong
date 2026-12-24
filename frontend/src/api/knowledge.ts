@@ -9,6 +9,8 @@ export interface KnowledgeResult {
   source?: string
   document_id?: string | null
   source_hash?: string | null
+  source_type?: string | null
+  source_url?: string | null
   document_version_id?: string | null
   page_number?: number | null
 }
