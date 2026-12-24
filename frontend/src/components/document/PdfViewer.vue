@@ -43,7 +43,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as pdfjsLib from 'pdfjs-dist'
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+// 让 Vite 输出独立的 .js worker，避免部署环境将原始 .mjs 作为二进制文件返回。
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?worker&url'
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
 import type { EvidenceBoundingBox } from '@/types/evidence'
 import { revealHighlights } from '@/utils/revealHighlights'
